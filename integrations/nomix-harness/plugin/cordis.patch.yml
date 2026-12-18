@@ -1,4 +1,11 @@
 - insert:
+    - id: business-identity
+      name: '@nomix-ai/nomix-ragflow/business-identity'
+    - id: knowledge-service
+      name: '@nomix-ai/nomix-ragflow/service'
+    - id: knowledge-gateway
+      name: '@nomix-ai/nomix-ragflow/gateway-provider'
+      disabled: true
     - id: knowledge
       name: '@nomix-ai/nomix-ragflow/plugin'
       disabled: true

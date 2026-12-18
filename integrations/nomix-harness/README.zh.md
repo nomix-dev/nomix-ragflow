@@ -1,10 +1,10 @@
 # Nomix RAGFlow
 
-1.2.0 版的服务端 SDK 和 Nomix Harness 0.2.12 插件共用一套 RAGFlow v1.1.0 开源版客户端。执行 `npm install @nomix-ai/nomix-ragflow@1.2.0` 安装 SDK。
+[English](README.md) · [服务端 SDK](contracts/SERVER-SDK.md) · [业务网关接入](contracts/GATEWAY-INTEGRATION.md) · [OpenAPI](contracts/knowledge-gateway.openapi.json)
 
-## 服务端使用
+## 服务端 SDK
 
-只使用 SDK 时无需安装 Harness。服务地址填写 RAGFlow 服务根路径，SDK 会追加 `/api/v1`。API Key 保存在服务端。
+使用 Node.js 22.19 及以上的 22.x 版本，或 Node.js 24 及以上版本。业务项目执行 `npm install @nomix-ai/nomix-ragflow@1.2.1` 安装 SDK。SDK 可独立使用，无需安装 Harness。业务后端保管 RAGFlow API Key，调用 RAGFlow v1.1.0 开源版。服务根地址省略 `/api/v1`。
 
 ```ts
 import { RagFlowBusinessClient } from '@nomix-ai/nomix-ragflow'
@@ -17,46 +17,31 @@ const result = await client.datasets.list({ page: 1, page_size: 10 })
 console.log(result.data?.map(dataset => dataset.name))
 ```
 
-[SDK 接入指南](contracts/SERVER-SDK.md) 包含上传、解析、检索、会话、记忆、流式调用及错误处理示例。业务端根据原生返回值判断处理结果。异步任务受理后需要继续查询处理状态。
+## Nomix Harness 0.2.12
 
-## Harness 插件
+**从 1.2.0 升级需要迁移插件配置。** 将直连 RAGFlow 的配置替换为下方的业务网关配置，并为每个会话绑定业务身份。RAGFlow API Key 由网关后端保管。
 
-执行 `npm pack @nomix-ai/nomix-ragflow@1.2.0` 下载安装包，再使用 `nomix plugin --profile <profile> add <tarball>` 安装。组合包默认禁用。在 Harness 凭据服务中配置 RAGFlow API Key，使用配置补丁启用插件。将示例中的服务地址、凭据引用和 Agent 预设名替换为实际值。
+执行 `npm pack @nomix-ai/nomix-ragflow@1.2.1` 下载安装包，再用 `nomix plugin --profile <profile> add <tarball>` 安装。组合包注册会话身份和知识服务。HTTP 提供方与 Agent 工具默认关闭。
+
+将业务网关服务令牌配置在 Harness 凭据服务中。在配置补丁里填写业务网关根地址、凭据引用、已实现的操作和实际存在的 Agent 预设。
 
 ```yaml
+- id: knowledge-gateway
+  disabled: false
+  config:
+    gatewayBaseURL: https://knowledge.example.com
+    serviceTokenRef: KNOWLEDGE_SERVICE_TOKEN
+    operations: [listSpaces, getSpace, listDocuments, getDocument, search, getCitation]
 - id: knowledge
   disabled: false
   config:
-    baseURL: http://127.0.0.1:9380
-    apiKeyRef: RAGFLOW_API_KEY
     agentToolsets:
-      - agentPreset: researcher
+      - agentPreset: reader
         toolset: read
-    requestTimeoutMs: 60000
-    inlineResultMaxBytes: 32768
 ```
 
-插件通过 Cordis 注册当前 Agent 可见的工具，使用 Harness 的凭据服务、工具执行与权限流程、附件服务和 spill 存储。工具在宿主进程内调用 SDK，无需额外部署知识服务。Harness 的 Typert API Gateway 负责远程客户端到宿主的调用，本插件不新增 Remote 方法。
+可信宿主为每个会话绑定稳定的主体标识 `principalId`、签名断言和过期时间。换主体须新建会话。网关校验服务令牌和用户断言，按当前用户权限确定资源范围，再由业务后端调用 SDK。RAGFlow API Key 仅存放在业务后端。每个作用域应恰好有一个可用的知识服务提供方。使用自定义提供方时保持 `knowledge-gateway` 关闭。
 
-所有请求使用该配置的 API Key。仅向允许使用这一权限范围的 Agent 开放工具。写入和删除操作由宿主执行审批策略。避免在未加密的公共网络上传递凭据。
+文件操作需要显式启用。上传和替换使用业务文件编号 `fileResourceId`。下载工具仅确认可下载状态，文件由业务应用重新鉴权后交付。
 
-| 工具集 | 新增能力 |
-|---|---|
-| `read` | 列出和读取数据集、文档、分块，下载文件，查询结构图，检索 |
-| `write` | 包含 read，支持列出会话附件、上传、更新文档、启动和停止解析、创建和更新分块 |
-| `admin` | 包含 write，支持创建和更新数据集、删除指定数据集、文档或分块 |
-
-工具参数直接使用原生字段。例如向 `knowledge_search` 提交 `{"dataset_ids":["数据集ID"],"question":"问题"}`。检索范围和参数由调用方指定。先用 `knowledge_attachment_list` 查看当前会话里的用户文件，再向 `knowledge_document_upload` 提交 `dataset_id`、`attachment_id` 和附件原始文件名 `name`。其中 `attachment_id` 取自列表里的 `attachmentId`。插件不接受任意文件路径。下载工具将文件保存为 Harness 附件。结构化结果超过 `inlineResultMaxBytes` 时，工具返回当前会话的 spill 定位信息。
-
-## 验证
-
-`npm run verify` 验证类型、测试、打包、独立 SDK 安装、Harness CLI 安装与卸载，HTTP 服务使用本机测试替身。以下两项实测需要可销毁、允许注册的本机 RAGFlow 实例和已配置的嵌入模型，会创建临时账号、密钥和测试数据。结束后清理测试实例。
-
-```powershell
-$env:NOMIX_TEST_RAGFLOW_URL = 'http://127.0.0.1:19486'
-$env:NOMIX_TEST_EMBEDDING = 'BAAI/bge-small-en-v1.5@Builtin'
-npm run test:ragflow
-npm run test:e2e
-```
-
-端到端脚本通过真实 CLI 启动独立 profile，在 Agent 会话内直接执行工具并核对附件、文档解析和向量检索结果，无需调用语言模型。
+在集成源码目录执行 `npm run verify` 检查包和隔离的 Harness 配置。真实服务测试需要可销毁的独立实例，详见[业务网关接入](contracts/GATEWAY-INTEGRATION.md)。

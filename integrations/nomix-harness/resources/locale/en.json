@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "RAGFlow Knowledge",
-    "description": "Search and manage datasets, documents and chunks through the native RAGFlow API."
+    "description": "Access authorized knowledge through the enterprise gateway using the current session identity."
   }
 }

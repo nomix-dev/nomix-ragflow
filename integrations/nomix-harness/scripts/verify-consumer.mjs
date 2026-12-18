@@ -23,6 +23,10 @@ import { RagFlowApiError } from '@nomix-ai/nomix-ragflow/errors'
 import '@nomix-ai/nomix-ragflow/types'
 
 assert.throws(() => import.meta.resolve('@nomix-ai/nomix-harness/package.json'), { code: 'ERR_MODULE_NOT_FOUND' })
+const { knowledgeGatewayRoutes, knowledgeGatewaySchemas } = await import('@nomix-ai/nomix-ragflow/knowledge-contract')
+const { operations } = await import('@nomix-ai/nomix-ragflow/manifest')
+assert.equal(operations.length, Object.keys(knowledgeGatewayRoutes).length)
+for (const op of operations) assert.ok(knowledgeGatewaySchemas[op.toolSchema])
 assert.equal(sdk.RagFlowBusinessClient, RagFlowBusinessClient)
 assert.equal(sdk.RagFlowApiError, RagFlowApiError)
 const client = new sdk.RagFlowBusinessClient({ baseURL: 'https://ragflow.example', accessToken: 'synthetic-key' })
@@ -39,6 +43,7 @@ assert.deepEqual(await client.datasets.list({ page: 2 }), { code: 0, data: [], t
 import { RagFlowBusinessClient, type RetrievalResult } from '@nomix-ai/nomix-ragflow'
 import type { RagFlowBusinessClientOptions } from '@nomix-ai/nomix-ragflow/client'
 import type { RetrieveRequest, RagFlowResult, FilterResult } from '@nomix-ai/nomix-ragflow/types'
+import type { KnowledgeDocumentDetail, RetrievalRequest } from '@nomix-ai/nomix-ragflow/knowledge-contract'
 import type { RagFlowApiError } from '@nomix-ai/nomix-ragflow/errors'
 
 export async function verify(options: RagFlowBusinessClientOptions, input: RetrieveRequest, error: RagFlowApiError) {

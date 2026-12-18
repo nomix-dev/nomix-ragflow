@@ -1,3 +1,4 @@
+import { operations } from '@nomix-ai/nomix-ragflow/manifest'
 import assert from 'node:assert/strict'
 import { realpath } from 'node:fs/promises'
 import { createRequire } from 'node:module'
@@ -7,12 +8,12 @@ import { Context, symbols } from '@nomix-ai/nomix-harness/plugin'
 import { AgentRegistry } from '@nomix-ai/nomix-harness/plugin/agent'
 import { AgentLoop } from '@nomix-ai/nomix-harness/plugin/agent-loop'
 import { SessionId } from '@nomix-ai/nomix-harness/plugin/session'
+import { credentialRef } from '@nomix-ai/nomix-harness/plugin/credentials'
 import { ToolCallId } from '@nomix-ai/nomix-harness/plugin/llm'
-import { createUserMessage } from '@nomix-ai/nomix-harness/plugin/llm'
 
 export const name = 'ragflow-profile-smoke-driver'
-export const inject = ['agents', 'agentLoop', 'tools', 'attachments', 'credentials', 'spillStore', 'systemPrompt', 'loader', 'appReady', 'appExit']
-const readTools = ['dataset_list','dataset_get','document_list','document_get','document_download','search','structure_get','chunk_list','chunk_get'].map(name => 'knowledge_' + name).sort()
+export const inject = ['businessIdentity', 'agents', 'agentLoop', 'tools', 'credentials', 'spillStore', 'systemPrompt', 'loader', 'appReady', 'appExit']
+const readTools = ['space_list','space_get','document_list','document_get','source_read','search'].map(name => 'knowledge_' + name).sort()
 export const smokeSession = 'ragflow-profile-smoke'
 // FiberState is a const enum; Harness's Loader fixtures use its ACTIVE wire value.
 const FIBER_ACTIVE = 2
@@ -25,74 +26,196 @@ async function installedArtifacts() {
   assert.equal(await realpath(fileURLToPath(import.meta.resolve('@nomix-ai/nomix-ragflow/plugin'))), await realpath(profileRequire.resolve('@nomix-ai/nomix-ragflow/plugin')))
 }
 
+async function exerciseManagement(call, user, other, documentId) {
+  const foreign = { documentId: other + '-doc' }
+  for (const action of ['disable', 'enable', 'parse', 'stop', 'reindex']) {
+    await call('document_' + action, foreign, true)
+  }
+  await call('document_replace', { ...foreign, fileResourceId: user + '-replacement' }, true)
+  await call('space_update', { knowledgeSpaceId: other, name: 'denied' }, true)
+  await call('space_delete', { knowledgeSpaceId: other }, true)
+  await call('chunk_list', foreign, true)
+  await call('chunk_create', { ...foreign, content: 'denied' }, true)
+  await call('chunk_update', { chunkId: other + '-chunk', content: 'denied' }, true)
+  await call('chunk_delete', { chunkId: other + '-chunk' }, true)
+  const name = user + '-' + crypto.randomUUID()
+  const { spaceId: knowledgeSpaceId } = await call('space_create', { name })
+  assert.equal((await call('space_get', { knowledgeSpaceId })).name, name)
+  await call('space_update', { knowledgeSpaceId, name: name + '-edited' })
+  assert.equal((await call('space_get', { knowledgeSpaceId })).name, name + '-edited')
+  assert.equal((await call('space_delete', { knowledgeSpaceId })).status, 'SUCCEEDED')
+  const doc = { documentId }
+  const renamed = user + '-edited.txt'
+  assert.equal((await call('document_update', { ...doc, name: renamed })).name, renamed)
+  assert.equal((await call('document_disable', doc)).status, '0')
+  assert.equal((await call('document_enable', doc)).status, '1')
+  const task = await call('document_reindex', doc)
+  assert.equal(task.status, 'RUNNING')
+  const ref = { operationId: task.operationId }
+  assert.equal((await call('operation_cancel', ref)).status, 'CANCELLED')
+  assert.equal((await call('operation_get', ref)).status, 'CANCELLED')
+  const retry = await call('operation_retry', ref)
+  assert.equal(retry.parentOperationId, task.operationId)
+  assert.notEqual(retry.operationId, task.operationId)
+  assert.equal((await call('operation_get', { operationId: retry.operationId })).status, 'RUNNING')
+  assert.equal((await call('document_stop', doc)).status, 'STOPPED')
+  assert.equal((await call('operation_get', { operationId: retry.operationId })).status, 'STOPPED')
+  await call('document_replace', { ...doc, fileResourceId: other + '-replacement' }, true)
+  assert.equal((await call('document_replace', { ...doc, fileResourceId: user + '-replacement' })).status, 'SUCCEEDED')
+  assert.equal((await call('document_parse', doc)).status, 'COMPLETED')
+  assert.deepEqual((await call('structure_get', doc)).nodes, [])
+  const list = async () => (await call('chunk_list', doc)).items.map(item => item.content).sort()
+  const original = user + ' replacement'
+  assert.deepEqual(await list(), [original])
+  const content = user + ' added'
+  const { chunkId } = await call('chunk_create', { ...doc, content })
+  assert.deepEqual(await list(), [original, content].sort())
+  const edited = user + ' edited'
+  await call('chunk_update', { chunkId, content: edited })
+  assert.deepEqual(await list(), [original, edited].sort())
+  await call('chunk_delete', { chunkId })
+  assert.deepEqual(await list(), [original])
+  assert.equal((await call('document_delete', doc)).status, 'SUCCEEDED')
+}
+
 async function liveRound(ctx, agent, round) {
+  const identities = JSON.parse(process.env.PROFILE_IDENTITIES)
+  const [user, other] = round === 0 ? ['alice', 'bob'] : ['bob', 'alice']
+  const successful = new Set()
   let serial = 0
-  const call = async (name, args) => {
-    const result = await ctx.tools.execute({ agent, name: 'knowledge_' + name, arguments: args,
-      callId: ToolCallId('live-' + round + '-' + serial++), signal: AbortSignal.timeout(60_000) })
-    assert.equal(result.isError, false, name + ': ' + JSON.stringify(result.error))
+  const bind = userAssertion => ctx.businessIdentity.bindSession({
+    sessionId: agent.id, principalId: user, userAssertion, expiresAtEpochSeconds: Math.floor(Date.now() / 1000) + 300,
+  })
+  const call = async (name, input, deny = false) => {
+    const result = await ctx.tools.execute({ agent, name: 'knowledge_' + name, arguments: { input },
+      callId: ToolCallId('live-' + round + '-' + serial++), signal: AbortSignal.timeout(60000) })
+    assert.equal(result.isError, deny, name + ': ' + JSON.stringify(result.error))
+    const serialized = JSON.stringify(result)
+    assert.ok(!serialized.includes(other + '-marker'))
+    assert.ok(!serialized.includes(identities.assertions[round]) && !serialized.includes(process.env.PROFILE_SMOKE_SERVICE_TOKEN))
+    if (name === 'document_download') assert.doesNotMatch(serialized, /downloadUrl|https?:\/\//i)
+    if (!deny) successful.add('knowledge_' + name)
     return result.value
   }
-  const embedding_model = process.env.NOMIX_TEST_EMBEDDING
-  const { data: dataset } = await call('dataset_create', { name: 'Harness-' + round, parse_type: 1, parser_id: 'general', embedding_model })
-  const dataset_id = dataset.id
-  assert.equal((await call('dataset_get', { dataset_id })).data.embedding_model, embedding_model)
-  const name = 'Renamed-' + round
-  await call('dataset_update', { dataset_id, name })
-  assert.equal((await call('dataset_get', { dataset_id })).data.name, name)
-  const text = 'Nomix Harness integration test round ' + round
-  const attachment = await ctx.attachments.saveFile({ name: 'test.txt', data: Buffer.from(text) })
-  const other = await ctx.attachments.saveFile({ name: 'other.txt', data: Buffer.from(text) })
-  assert.equal(other.attachmentId, attachment.attachmentId)
-  agent.session.append('user/message', createUserMessage({ content: [{ type: 'file', attachment: other }, { type: 'file', attachment }], source: { kind: 'user' } }), { surfaceOp: 'append' })
-  const file = (await call('attachment_list', {})).find(item => item.name === attachment.name)
-  const denied = await ctx.tools.execute({ agent, name: 'knowledge_document_upload', arguments: { dataset_id, attachment_id: 'not-in-this-session', name: file.name },
-    callId: ToolCallId('denied-' + round), signal: AbortSignal.timeout(5000) })
-  assert.equal(denied.isError, true)
-  assert.equal(file.attachmentId, attachment.attachmentId)
-  const { data: [doc] } = await call('document_upload', { dataset_id, attachment_id: file.attachmentId, name: file.name })
-  assert.equal(doc.name, file.name)
-  const target = { dataset_id, document_id: doc.id }
-  await call('document_update', { ...target, name: 'updated.txt' })
-  const listed = await call('document_list', { dataset_id, ids: [doc.id] })
-  assert.equal(listed.data.docs[0].name, 'updated.txt')
-  const downloaded = await call('document_download', target)
-  assert.equal(downloaded.attachmentId, attachment.attachmentId)
-  assert.equal((await call('document_parse', { dataset_id, document_ids: [doc.id] })).data.success_count, 1)
-  for (let attempt = 0; ; attempt++) {
-    const state = (await call('document_get', target)).data.docs[0].ingestion_status
-    assert.notEqual(state, 'FAILED')
-    if (state === 'COMPLETED') break
-    assert.ok(attempt < 60, 'Ingestion timeout')
-    await new Promise(resolve => setTimeout(resolve, 500))
+  await call('space_list', {}, true)
+  if (!round) {
+    for (const invalid of [identities.revoked, identities.wrongSession, identities.expired]) {
+      bind(invalid)
+      await call('space_list', {}, true)
+    }
   }
-  const stopped = await call('document_stop', { dataset_id, document_ids: [doc.id] })
-  assert.equal(stopped.data.success_count, 0)
-  assert.equal(stopped.data.errors.length, 1)
-  assert.equal((await call('structure_get', target)).data.total_entities, 0)
-  const result = await call('search', { question: 'Nomix Harness', dataset_ids: [dataset_id], document_ids: [doc.id], vector_similarity_weight: 1 })
-  assert.equal(result.data.chunks[0].content, text)
-  assert.equal(result.data.chunks[0].document_id, doc.id)
-  const [chunk] = (await call('chunk_list', target)).data.chunks
-  assert.equal(chunk.content, text)
-  const source = { ...target, chunk_id: chunk.id }
-  assert.equal((await call('chunk_get', source)).data.doc_id, doc.id)
-  assert.equal((await call('chunk_update', { ...source, available: true })).data.status, 'processing')
-  const created = await call('chunk_create', { ...target, content: 'extra ' + round })
-  assert.equal(created.data.status, 'processing')
-  const extra = created.data.chunk.id
-  assert.ok(extra)
-  for (let attempt = 0; ; attempt++) {
-    const rows = (await call('chunk_list', target)).data.chunks
-    if (rows.some(row => row.id === extra)) break
-    assert.ok(attempt < 60, 'Chunk indexing timeout')
-    await new Promise(resolve => setTimeout(resolve, 500))
+  const release = bind(identities.assertions[round])
+  const switchOwner = () => ctx.businessIdentity.bindSession({
+    sessionId: agent.id, principalId: other, userAssertion: identities.assertions[1 - round],
+    expiresAtEpochSeconds: Math.floor(Date.now() / 1000) + 300,
+  })
+  assert.throws(switchOwner, { code: 'KNOWLEDGE_FORBIDDEN', status: 403 })
+  const spaces = await call('space_list', {})
+  assert.deepEqual(spaces.items.map(s => s.spaceId).sort(), [user, 'public'].sort())
+  assert.equal(spaces.pagination.totalItems, 2)
+  const docs = await call('document_list', { knowledgeSpaceId: user })
+  assert.deepEqual(docs.items.map(d => d.documentId), [user + '-doc'])
+  assert.equal((await call('document_get', { documentId: user + '-doc' })).spaceId, user)
+  const result = await call('search', { query: 'marker' })
+  assert.deepEqual(result.hits.map(row => row.content).sort(), [user + '-marker', 'public-marker'].sort())
+  const chunkId = user + '-chunk'
+  assert.deepEqual(await call('chunk_get', { chunkId }), { chunkId, documentId: user + '-doc', content: user + '-marker' })
+  const citation = await call('source_read', { citationId: user + '-cite' })
+  assert.equal(citation.matchedContent, user + '-marker')
+  await call('space_get', { knowledgeSpaceId: other }, true)
+  await call('document_list', { knowledgeSpaceId: other }, true)
+  await call('document_get', { documentId: other + '-doc' }, true)
+  await call('document_download', { documentId: other + '-doc' }, true)
+  await call('document_update', { documentId: other + '-doc', name: 'denied' }, true)
+  await call('document_delete', { documentId: other + '-doc' }, true)
+  await call('structure_get', { documentId: other + '-doc' }, true)
+  await call('chunk_get', { chunkId: other + '-chunk' }, true)
+  for (const action of ['get', 'cancel', 'retry']) await call('operation_' + action, { operationId: other + '-task' }, true)
+  await call('source_read', { citationId: other + '-cite' }, true)
+  await call('search', { query: 'marker', knowledgeSpaceIds: [other] }, true)
+  await call('search', { query: 'marker', documentIds: [other + '-doc'] }, true)
+  assert.equal(ctx.tools.get('knowledge_attachment_list', agent), undefined)
+  const fileResourceId = user + '-file'
+  await call('document_upload', { knowledgeSpaceId: other, fileResourceId }, true)
+  await call('document_upload', { knowledgeSpaceId: user, fileResourceId: other + '-file' }, true)
+  const uploaded = await call('document_upload', { knowledgeSpaceId: user, fileResourceId })
+  assert.equal(uploaded.documentId, user + '-uploaded')
+  const documentId = user + '-doc'
+  assert.deepEqual(await call('document_download', { documentId }), { documentId, fileName: user + '.txt', downloadAvailable: true })
+  assert.equal((await call('operation_get', { operationId: uploaded.operationId })).status, 'SUCCEEDED')
+  await exerciseManagement(call, user, other, uploaded.documentId)
+  assert.deepEqual([...successful].sort(), operations.map(op => op.tool).sort())
+  console.log('PASS ' + user + ' ' + successful.size + ' successful knowledge tools')
+  if (round === 0) {
+    // Only the gateway's permissions change. Keep the same session and signed assertion.
+    await new Promise(resolve => {
+      const onMessage = message => {
+        if (message?.type !== 'profile-smoke:revoked') return
+        process.off('message', onMessage)
+        resolve()
+      }
+      process.on('message', onMessage)
+      process.send({ type: 'profile-smoke:revoke-alice' })
+    })
+    assert.deepEqual((await call('space_list', {})).items, [])
+    assert.deepEqual((await call('search', { query: 'marker' })).hits, [])
+    await call('chunk_get', { chunkId }, true)
+    await call('source_read', { citationId: user + '-cite' }, true)
+    await call('document_download', { documentId }, true)
+    await call('operation_get', { operationId: uploaded.operationId }, true)
   }
-  assert.equal((await call('chunk_delete', { ...target, chunk_id: extra })).data.deleted_count, 1)
-  await call('document_delete', target)
-  await call('dataset_delete', { dataset_id })
-  assert.equal((await call('dataset_list', {})).data.some(d => d.id === dataset_id), false)
-  console.log('PASS Harness -> Nomix SDK -> RAGFlow v1.1.0: dataset, upload, download, ingestion, chunks, vector search and deletion', round)
+  release()
+  assert.throws(switchOwner, { code: 'KNOWLEDGE_FORBIDDEN', status: 403 })
+  await call('space_list', {}, true)
+  console.log('PASS Harness -> authenticated Gateway -> SDK -> RAGFlow: ' + user + ' scope, citations and cross-user denials')
+}
+
+async function checkCustomProvider(ctx, agent) {
+  const knowledge = agent.ctx.get('knowledge', true)
+  const assertion = JSON.parse(process.env.PROFILE_IDENTITIES).assertions[1]
+  const token = process.env.PROFILE_SMOKE_SERVICE_TOKEN
+  const bind = () => ctx.businessIdentity.bindSession({
+    sessionId: agent.id, principalId: 'bob', userAssertion: assertion, expiresAtEpochSeconds: Math.floor(Date.now() / 1000) + 60,
+  })
+  const direct = () => knowledge.execute({ sessionId: agent.id, credentials: ctx.credentials, toolCallId: 'direct',
+    requestId: 'direct', signal: AbortSignal.timeout(5000) }, 'search', { query: 'public' })
+  const calls = []
+  const remove = knowledge.registerProvider({
+    id: 'custom',
+    handlers: {
+      async search(operation, { query }) {
+        const credential = await operation.credentials.resolve(credentialRef('PROFILE_SMOKE_SERVICE_TOKEN'))
+        assert.ok(credential.value === token && operation.identity.userAssertion === assertion)
+        calls.push(query)
+        const content = query === 'assertion' ? operation.identity.userAssertion : 'public'
+        const metadata = query === 'credential' ? { nested: ['Bearer ' + credential.value] } : { authorization: 'public' }
+        return { hits: [{ documentId: 'd', citationId: 'c', content, metadata, internal: 'private-field' }] }
+      },
+    },
+  })
+  const release = bind()
+  try {
+    for (const query of ['public', 'assertion', 'credential']) {
+      const result = await ctx.tools.execute({ agent, name: 'knowledge_search', arguments: { input: { query } },
+        callId: ToolCallId('custom-' + query), signal: AbortSignal.timeout(5000) })
+      assert.equal(result.isError, query !== 'public')
+      const serialized = JSON.stringify(result)
+      for (const secret of [assertion, token, 'private-field']) assert.ok(!serialized.includes(secret))
+      if (query === 'public') assert.equal(result.value.hits[0].metadata.authorization, 'public')
+    }
+    assert.equal((await direct()).hits[0].content, 'public')
+    release()
+    await assert.rejects(direct(), { status: 401 })
+    assert.deepEqual(calls, ['public', 'assertion', 'credential', 'public'])
+  } finally {
+    release()
+    remove()
+  }
+  const unbind = bind()
+  try {
+    await assert.rejects(direct(), /Knowledge provider unavailable/)
+  } finally { unbind() }
+  console.log('PASS Harness custom provider: assertion and token filtering, identity release and provider removal')
 }
 
 export async function auditProfile(ctx) {
@@ -123,31 +246,47 @@ export async function auditProfile(ctx) {
       ? ctx.get('agentPresets', true).select(outside.agent, preset)
       : outside.agent.session.append('agent-preset/selected', { agentPreset: preset })
     await select('manager')
-    assert.ok(ctx.tools.get('knowledge_dataset_delete', outside.agent))
+    assert.ok(ctx.tools.get('knowledge_space_delete', outside.agent))
     await select('reader')
-    assert.deepEqual(await knowledgeTools(outside.agent), readTools)
-    assert.equal(ctx.tools.get('knowledge_dataset_delete', outside.agent), undefined)
+    const activeRead = process.env.PROFILE_RAGFLOW_LIVE
+      ? operations.filter(op => !op.write).map(op => op.tool).sort() : readTools
+    assert.deepEqual(await knowledgeTools(outside.agent), activeRead)
+    assert.equal(ctx.tools.get('knowledge_space_delete', outside.agent), undefined)
     await select('outside')
     await assertNoTools(outside.agent)
+    const runs = []
     for (let round = 0; round < 2; round++) {
       const handle = await ctx.agents.create({ sessionId: SessionId(`${smokeSession}-${round}`), meta: { agentPreset: 'smoke' } })
       handles.push(handle)
       const { agent } = handle
       assert.ok(original(ctx.agents.get(agent.id)) === original(agent), 'registry must return the created Agent')
       assert.ok(agent.ctx instanceof Context)
-      for (const key of ['agents', 'tools', 'attachments', 'credentials', 'systemPrompt', 'agentLoop']) {
+      for (const key of ['agents', 'tools', 'credentials', 'systemPrompt', 'agentLoop']) {
         assert.ok(original(agent.ctx.get(key, true)) === original(ctx.get(key, true)), `Agent has separate ${key} instance`)
       }
 
       if (process.env.PROFILE_RAGFLOW_LIVE) {
-        await liveRound(ctx, agent, round)
+        runs.push(() => liveRound(ctx, agent, round))
+        if (round === 0) continue
+        const results = await Promise.allSettled(runs.map(run => run()))
+        for (const result of results) if (result.status === 'rejected') throw result.reason
       } else {
         assert.deepEqual(await knowledgeTools(agent), readTools)
-        const result = await ctx.tools.execute({ agent, name: 'knowledge_search', callId: ToolCallId('smoke-' + round), arguments: { question: 'profile smoke', dataset_ids: ['test'] }, signal: AbortSignal.timeout(5000) })
+        ctx.businessIdentity.bindSession({ sessionId: agent.id, principalId: agent.id, userAssertion: 'user-' + agent.id, expiresAtEpochSeconds: Math.floor(Date.now()/1000) + 60 })
+        const result = await ctx.tools.execute({ agent, name: 'knowledge_search', callId: ToolCallId('smoke-' + round), arguments: { input: { query: 'profile smoke' } }, signal: AbortSignal.timeout(5000) })
         assert.equal(result.isError, false, JSON.stringify(result.error))
-        assert.equal(result.value.data.total, 0)
+        assert.deepEqual(result.value.hits, [])
       }
       if (round === 1) {
+        if (process.env.PROFILE_RAGFLOW_LIVE) {
+          const gateway = entryFor('knowledge-gateway')
+          const providerFiber = gateway.fiber
+          await ctx.loader.update(gateway.id, { disabled: true })
+          await providerFiber.dispose()
+          await assertNoTools(agent)
+          await checkCustomProvider(ctx, agent)
+          await assertNoTools(agent)
+        }
         const consumerFiber = consumer.fiber
         await ctx.loader.update(consumer.id, { disabled: true })
         assert.equal(consumer.options.disabled, true)

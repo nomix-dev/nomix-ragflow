@@ -10,7 +10,7 @@ const read = path => execFileSync('tar', ['-xOf', tarball, 'package/' + path.rep
 await checkContracts(read)
 
 const required = [
-  'package.json', 'LICENSE', 'README.md', 'README.zh.md', 'contracts/SERVER-SDK.md',
+  'package.json', 'LICENSE', 'README.md', 'README.zh.md', 'contracts/SERVER-SDK.md', 'contracts/GATEWAY-INTEGRATION.md', 'contracts/knowledge-gateway.openapi.json',
   'plugin/cordis.patch.yml', 'resources/icon.svg',
   'resources/locale/en.json', 'resources/locale/zh.json',
   'resources/plugin/locale/en.json', 'resources/plugin/locale/zh.json',

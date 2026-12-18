@@ -12,11 +12,13 @@ export async function checkContracts(read) {
   await assertPluginManifest(pkg, read)
   assert.equal(pkg.peerDependenciesMeta?.[harness]?.optional, true, 'The SDK must install without Harness')
   const entries = { '.': 'src/index', './client': 'src/client', './errors': 'src/errors', './types': 'src/types', './plugin': 'plugin/index' }
+  for (const module of ['business-identity','service','gateway-provider','manifest','knowledge-contract']) entries['./' + module] = 'plugin/' + module
+  assert.equal(pkg.exports['./knowledge-openapi.json'], './contracts/knowledge-gateway.openapi.json')
   for (const [key, file] of Object.entries(entries)) {
     assert.deepEqual(pkg.exports[key], { types: './lib/' + file + '.d.ts', default: './lib/' + file + '.js' })
   }
   assert.deepEqual(Object.keys(pkg.exports).sort(), [
-    ...Object.keys(entries), './package.json', './icon', './locale/*.json', './plugin/icon', './plugin/locale/*.json',
+    ...Object.keys(entries), './knowledge-openapi.json', './package.json', './icon', './locale/*.json', './plugin/icon', './plugin/locale/*.json',
   ].sort())
   assert.equal(pkg.nomix.bundle.patch, './plugin/cordis.patch.yml')
   const patch = read(pkg.nomix.bundle.patch).toString('utf8')

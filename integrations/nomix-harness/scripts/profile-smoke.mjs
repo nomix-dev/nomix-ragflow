@@ -7,7 +7,7 @@ import { join } from 'node:path'
 
 const token = 'profile-smoke-service'
 
-export function profileSmokePatches(home, baseURL) {
+export function profileSmokePatches(home, baseURL, operations) {
   return [
     ...(process.env.PROFILE_RAGFLOW_LIVE ? [{ insert: [
       { id: 'agent-preset-registry', name: '@nomix-ai/nomix-agent-preset-registry', config: { default: 'outside' } },
@@ -16,7 +16,11 @@ export function profileSmokePatches(home, baseURL) {
     { id: 'agent-loop', config: { agents: [] } },
     { id: 'credentials', config: { nomixHome: home, watch: false } },
     { id: 'spill-local', config: { root: join(home, 'spill'), cleanupPeriodDays: 0 } },
-    { id: 'knowledge', disabled: false, config: { baseURL, apiKeyRef: 'PROFILE_SMOKE_SERVICE_TOKEN', agentToolsets: [{ agentPreset: 'reader', toolset: 'read' }, { agentPreset: 'manager', toolset: 'admin' }, { agentPreset: 'smoke', toolset: process.env.PROFILE_RAGFLOW_LIVE ? 'admin' : 'read' }], requestTimeoutMs: 60_000 } },
+    { id: 'knowledge-gateway', disabled: false, config: {
+      gatewayBaseURL: baseURL, serviceTokenRef: 'PROFILE_SMOKE_SERVICE_TOKEN',
+      ...(process.env.PROFILE_RAGFLOW_LIVE && { operations }),
+    } },
+    { id: 'knowledge', disabled: false, config: { agentToolsets: [{ agentPreset: 'reader', toolset: 'read' }, { agentPreset: 'manager', toolset: 'admin' }, { agentPreset: 'smoke', toolset: process.env.PROFILE_RAGFLOW_LIVE ? 'admin' : 'read' }], requestTimeoutMs: 60_000 } },
   ]
 }
 
@@ -31,12 +35,15 @@ export async function startServer() {
         assert.ok(body.length < 16_384, 'unexpected Server request size')
       }
       assert.equal(req.method, 'POST')
-      assert.equal(req.url, '/api/v1/retrieval')
-      assert.deepEqual(JSON.parse(body), { question: 'profile smoke', dataset_ids: ['test'] })
+      assert.equal(req.url, '/internal/v1/knowledge/search')
+      assert.deepEqual(JSON.parse(body), { query: 'profile smoke' })
       assert.equal(req.headers.authorization, 'Bearer ' + token)
+      const session = req.headers['x-harness-session-id']
+      assert.equal(req.headers['x-user-assertion'], 'user-' + session)
+      assert.ok(req.headers['x-tool-call-id'])
       requests.push(req.url)
       res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({code: 0, data: { chunks: [], total: 0, doc_aggs: [] }}))
+      res.end(JSON.stringify({ data: { hits: [] }, meta: { success: true, requestId: req.headers['x-request-id'], traceId: 'test-trace', error: null } }))
     } catch (error) {
       failures.push(error)
       res.writeHead(500, { 'content-type': 'application/json' })
@@ -53,7 +60,7 @@ export async function startServer() {
   }
 }
 
-export function waitForAudit(child, timeoutMs = 30_000) {
+export function waitForAudit(child, timeoutMs = 30_000, revokeAliceAccess) {
   return new Promise((resolve, reject) => {
     let ready = false
     const finish = (error, value) => {
@@ -72,6 +79,9 @@ export function waitForAudit(child, timeoutMs = 30_000) {
           assert.equal(ready, false, 'duplicate ready')
           ready = true
           child.send({ type: 'profile-smoke:trigger' }, error => { if (error) finish(error) })
+        } else if (message?.type === 'profile-smoke:revoke-alice') {
+          assert.ok(ready && revokeAliceAccess?.())
+          child.send({ type: 'profile-smoke:revoked' }, error => { if (error) finish(error) })
         } else if (message?.type === 'profile-smoke:result') {
           assert.equal(ready, true, 'result before ready')
           assert.equal(message.ok, true, message.error ?? 'driver reported failure')
@@ -105,7 +115,7 @@ export async function stopProfile(child, graceMs = 7_000, killMs = 2_000) {
 }
 
 export async function smokeInstalledProfile({ home, profileDir, cli, env, runCli, harnessVersion }) {
-  const server = env.PROFILE_RAGFLOW_LIVE ? undefined : await startServer()
+  const server = env.PROFILE_RAGFLOW_LIVE ? await (await import('./live-gateway.mjs')).startLiveGateway() : await startServer()
   let child
   const failures = []
   try {
@@ -116,13 +126,13 @@ export async function smokeInstalledProfile({ home, profileDir, cli, env, runCli
     await writeFile(join(driver, 'cordis.patch.yml'), JSON.stringify([{ insert: [{ id: 'profile-smoke-driver', name: '@local/ragflow-profile-smoke' }] }]))
     runCli(['plugin', '--profile', 'ragflow-audit', 'add', driver])
     const patch = join(home, 'profile-smoke.patch.yml')
-    await writeFile(patch, JSON.stringify(profileSmokePatches(home, server?.url ?? env.NOMIX_TEST_RAGFLOW_URL)))
-    child = fork(cli, ['--profile', 'ragflow-audit', '--patch', patch], { cwd: profileDir, env: { ...env, PROFILE_SMOKE_DIRECTORY: profileDir, PROFILE_SMOKE_SERVICE_TOKEN: server ? token : env.PROFILE_SMOKE_SERVICE_TOKEN, NOMIX_TELEMETRY_DISABLED: '1' }, stdio: ['ignore', 'inherit', 'inherit', 'ipc'] })
-    await waitForAudit(child, 120_000)
-    server?.assertComplete()
+    await writeFile(patch, JSON.stringify(profileSmokePatches(home, server.url, server.operations)))
+    child = fork(cli, ['--profile', 'ragflow-audit', '--patch', patch], { cwd: profileDir, env: { ...env, PROFILE_SMOKE_DIRECTORY: profileDir, PROFILE_SMOKE_SERVICE_TOKEN: server.token ?? token, PROFILE_IDENTITIES: JSON.stringify({ assertions: server.assertions, revoked: server.revoked, wrongSession: server.wrongSession, expired: server.expired }), NOMIX_TELEMETRY_DISABLED: '1' }, stdio: ['ignore', 'inherit', 'inherit', 'ipc'] })
+    await waitForAudit(child, 240_000, server.revokeAliceAccess)
+    server.assertComplete()
   } catch (error) { failures.push(error) }
   try { if (child) await stopProfile(child) } catch (error) { failures.push(error) }
-  try { await server?.close() } catch (error) { failures.push(error) }
+  try { await server.close() } catch (error) { failures.push(error) }
   if (failures.length === 1) throw failures[0]
   if (failures.length) throw new AggregateError(failures, 'profile smoke/shutdown failed')
   assert.equal(child.exitCode, 0, 'profile CLI must exit successfully after smoke')
