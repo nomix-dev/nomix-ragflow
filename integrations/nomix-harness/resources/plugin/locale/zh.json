@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Agent 知识工具",
-    "description": "通过共享知识服务，为配置的 Agent 预设安装知识检索、引用和维护工具。"
+    "title": "RAGFlow 知识库",
+    "description": "通过 RAGFlow 原生 API 检索知识、管理数据集、文档和分块。"
   }
 }

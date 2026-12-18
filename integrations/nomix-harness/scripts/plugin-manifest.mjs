@@ -9,7 +9,7 @@ export async function assertPluginManifest(manifest, readResource) {
   assert.equal(manifest.dependencies?.[harness], undefined, 'Do not install a private Harness runtime dependency')
   assert.equal(manifest.optionalDependencies?.[harness], undefined, 'Harness must not be an optional runtime dependency')
   assert.ok(manifest.files?.includes('resources/'), 'Publish the display resources')
-  for (const entry of ['', 'plugin/', 'gateway-provider/', 'business-identity/', 'service/']) {
+  for (const entry of ['', 'plugin/']) {
     const localeExport = manifest.exports?.[`./${entry}locale/*.json`]
     assert.equal(localeExport, `./resources/${entry}locale/*.json`, `Missing locale export for ${entry || 'bundle'}`)
     for (const locale of ['en', 'zh']) {

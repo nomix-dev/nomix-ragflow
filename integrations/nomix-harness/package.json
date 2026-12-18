@@ -1,6 +1,6 @@
 {
   "name": "@nomix-ai/nomix-ragflow",
-  "version": "1.1.4",
+  "version": "1.2.0",
   "description": "Nomix Harness knowledge plugin and native RAGFlow server SDK",
   "license": "Apache-2.0",
   "type": "module",
@@ -25,60 +25,28 @@
       "default": "./lib/src/index.js"
     },
     "./plugin": {
-      "types": "./lib/packages/dsh-bundle-ragflow-knowledge/plugin.d.ts",
-      "default": "./lib/packages/dsh-bundle-ragflow-knowledge/plugin.js"
-    },
-    "./gateway-provider": {
-      "types": "./lib/packages/dsh-knowledge-gateway/provider.d.ts",
-      "default": "./lib/packages/dsh-knowledge-gateway/provider.js"
-    },
-    "./business-identity": {
-      "types": "./lib/packages/dsh-business-identity/business-identity.d.ts",
-      "default": "./lib/packages/dsh-business-identity/business-identity.js"
-    },
-    "./knowledge-contract": {
-      "types": "./lib/packages/dsh-knowledge/knowledge-openapi.generated.d.ts",
-      "default": "./lib/packages/dsh-knowledge/knowledge-openapi.generated.js"
-    },
-    "./knowledge-openapi.json": "./contracts/knowledge-gateway.openapi.json",
-    "./manifest": {
-      "types": "./lib/src/manifest.d.ts",
-      "default": "./lib/src/manifest.js"
-    },
-    "./service": {
-      "types": "./lib/packages/dsh-knowledge/service.d.ts",
-      "default": "./lib/packages/dsh-knowledge/service.js"
+      "types": "./lib/plugin/index.d.ts",
+      "default": "./lib/plugin/index.js"
     },
     "./package.json": "./package.json",
     "./locale/*.json": "./resources/locale/*.json",
     "./icon": "./resources/icon.svg",
     "./plugin/locale/*.json": "./resources/plugin/locale/*.json",
-    "./plugin/icon": "./resources/icon.svg",
-    "./gateway-provider/locale/*.json": "./resources/gateway-provider/locale/*.json",
-    "./gateway-provider/icon": "./resources/icon.svg",
-    "./business-identity/locale/*.json": "./resources/business-identity/locale/*.json",
-    "./business-identity/icon": "./resources/icon.svg",
-    "./service/locale/*.json": "./resources/service/locale/*.json",
-    "./service/icon": "./resources/icon.svg"
+    "./plugin/icon": "./resources/icon.svg"
   },
   "files": [
     "resources/",
-    "contracts/ALIGNMENT.md",
-    "contracts/DEPENDENCY-AUDIT.md",
-    "contracts/GATEWAY-INTEGRATION.md",
     "contracts/SERVER-SDK.md",
-    "contracts/knowledge-gateway.openapi.json",
     "lib/**/*.js",
     "lib/**/*.d.ts",
-    "lib/**/*.json",
-    "packages/dsh-bundle-ragflow-knowledge/cordis.patch.yml",
+    "plugin/cordis.patch.yml",
     "README.md",
     "README.zh.md",
     "LICENSE"
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/ditgaldev/nomix-ragflow.git",
+    "url": "git+https://github.com/nomix-dev/nomix-ragflow.git",
     "directory": "integrations/nomix-harness"
   },
   "publishConfig": {
@@ -91,22 +59,22 @@
   },
   "nomix": {
     "bundle": {
-      "patch": "./packages/dsh-bundle-ragflow-knowledge/cordis.patch.yml"
+      "patch": "./plugin/cordis.patch.yml"
     }
   },
   "scripts": {
     "build": "npm run clean && tsc -p tsconfig.build.json",
     "clean": "node -e \"require('node:fs').rmSync('lib',{recursive:true,force:true})\"",
-    "lint": "oxlint src packages tests scripts",
+    "lint": "oxlint src plugin tests scripts",
     "test": "vitest run",
+    "test:ragflow": "npm run build && node scripts/test-ragflow.mjs",
     "typecheck": "tsc --noEmit",
-    "contracts:generate": "node scripts/generate-knowledge-contract.mjs",
-    "contracts:check": "node scripts/generate-knowledge-contract.mjs --check",
-    "verify:source": "npm run contracts:check && npm run typecheck && npm run typecheck:workspaces && npm run lint && npm run test && npm run build",
+    "contracts:check": "node scripts/check-contracts.mjs",
+    "verify:source": "npm run contracts:check && npm run typecheck && npm run lint && npm run test && npm run build",
     "verify:package": "node scripts/verify-package.mjs",
     "verify": "npm run verify:source && npm run verify:package",
     "prepack": "npm run verify:source",
-    "typecheck:workspaces": "npm run typecheck --workspaces"
+    "test:e2e": "npm run build && node scripts/test-e2e.mjs"
   },
   "peerDependencies": {
     "@nomix-ai/nomix-harness": "0.2.12"
@@ -114,8 +82,6 @@
   "devDependencies": {
     "@nomix-ai/nomix-harness": "0.2.12",
     "@types/node": "24.5.2",
-    "ajv": "8.20.0",
-    "ajv-formats": "3.0.1",
     "oxlint": "1.14.0",
     "sharp": "0.35.5",
     "typescript": "5.9.2",
@@ -126,7 +92,9 @@
       "fflate": "0.8.3"
     }
   },
-  "workspaces": [
-    "packages/*"
-  ]
+  "peerDependenciesMeta": {
+    "@nomix-ai/nomix-harness": {
+      "optional": true
+    }
+  }
 }

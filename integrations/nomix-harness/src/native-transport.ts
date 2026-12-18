@@ -19,7 +19,6 @@ export function resourceId(value: string): string {
 export function resourceIds(values: readonly string[]): string[] {
   if (!Array.isArray(values) || values.length === 0) throw new TypeError('At least one explicit resource ID is required')
   values.forEach(resourceId)
-  if (new Set(values).size !== values.length) throw new TypeError('Resource IDs must be unique')
   return [...values]
 }
 
@@ -28,6 +27,41 @@ async function abortable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   let cancel: () => void = () => undefined
   const aborted = new Promise<never>((_, reject) => { cancel = () => reject(signal.reason); signal.addEventListener('abort', cancel, { once: true }) })
   try { return await Promise.race([work, aborted]) } finally { signal.removeEventListener('abort', cancel) }
+}
+
+// Only message records use int64 identifiers. Keep metadata, diagnostics and task payloads unchanged.
+function parseBody(text: string, path: string, status: number): unknown {
+  const list = /^memories\/[^/]+$/u.test(path)
+  const item = /^messages\/[^/]+\/content$/u.test(path)
+  if (!list && !item && path !== 'messages' && path !== 'messages/search') return JSON.parse(text)
+  const ids = new WeakMap<object, Record<string, string | undefined>>()
+  const result = JSON.parse(text, function (this: object, key: string, value: unknown, context?: { source?: string }) {
+    if ((key === 'message_id' || key === 'source_id') && typeof value === 'number') {
+      const fields = ids.get(this) ?? {}
+      fields[key] = context?.source
+      ids.set(this, fields)
+    }
+    return value
+  })
+  if (result?.code !== 0) return result
+  const records = list ? result.data?.messages?.message_list : item ? [result.data] : result.data
+  if (!Array.isArray(records)) return result
+  for (const record of records) {
+    const entries = list && Array.isArray(record?.extract) ? [record, ...record.extract] : [record]
+    for (const entry of entries) {
+      for (const [key, source] of Object.entries(ids.get(entry) ?? {})) {
+        if (source && /^\d+$/u.test(source)) entry[key] = source
+        else if (Number.isSafeInteger(entry[key])) entry[key] = String(entry[key])
+        else throw new RagFlowApiError('UNSAFE_MEMORY_ID', status)
+      }
+    }
+  }
+  return result
+}
+
+function uploadedIds(data: unknown): string[] {
+  if (!Array.isArray(data)) return []
+  return data.flatMap(item => typeof item?.id === 'string' && /^[a-zA-Z0-9_-]+$/u.test(item.id) ? [item.id] : [])
 }
 
 export class NativeTransport {
@@ -42,14 +76,24 @@ export class NativeTransport {
     this.root = root
     this.timeoutMs = config.timeoutMs ?? 60_000
     this.maxBytes = config.maxResponseBytes ?? 16 * 1024 * 1024
-    if (!Number.isSafeInteger(this.timeoutMs) || this.timeoutMs < 1 || this.timeoutMs > 300_000) throw new TypeError('timeoutMs must be 1–300000')
-    if (!Number.isSafeInteger(this.maxBytes) || this.maxBytes < 1 || this.maxBytes > 64 * 1024 * 1024) throw new TypeError('maxResponseBytes must be 1–67108864')
+    if (!Number.isSafeInteger(this.timeoutMs) || this.timeoutMs < 0 || this.timeoutMs > 2147483647) throw new TypeError('timeoutMs must be 0–2147483647')
+    if (!Number.isSafeInteger(this.maxBytes) || this.maxBytes < 0) throw new TypeError('maxResponseBytes must be a nonnegative safe integer')
     if (typeof config.accessToken !== 'function' && (typeof config.accessToken !== 'string' || !config.accessToken.trim())) throw new TypeError('accessToken is required')
   }
 
   async json<T>(method: string, path: string, body?: unknown, query?: NativeQuery, options?: RequestOptions): Promise<RagFlowResult<T>> {
     const response = await this.raw(method, path, body, query, options)
-    return this.envelope<T>(response)
+    return this.envelope<T>(response, path, body instanceof FormData)
+  }
+
+  async completion<T>(path: string, payload: Record<string, unknown>, options?: RequestOptions): Promise<T> {
+    const stream = payload.stream === true
+    const response = await this.raw('POST', path, payload, undefined, options, stream)
+    if (stream && response.headers.get('content-type')?.toLowerCase().startsWith('text/event-stream')) return response as T
+    const openAI = payload['openai-compatible'] === true
+    const result = await this.envelope(response, path, false, openAI)
+    if (stream) throw new RagFlowApiError('INVALID_STREAM_RESPONSE', response.status, { response: result })
+    return result as T
   }
 
   async download(path: string, options?: RequestOptions): Promise<Response> {
@@ -58,42 +102,59 @@ export class NativeTransport {
     // attachments, so Content-Type alone must not classify a file as an error.
     if (/\battachment\b/iu.test(response.headers.get('content-disposition') ?? '')) return response
     if ((response.headers.get('content-type') ?? '').includes('json')) {
-      await this.envelope(response)
+      await this.envelope(response, path, false)
       throw new RagFlowApiError('INVALID_DOWNLOAD_RESPONSE', response.status)
     }
     await response.body?.cancel()
     throw new RagFlowApiError('INVALID_DOWNLOAD_RESPONSE', response.status)
   }
 
-  private async envelope<T>(response: Response): Promise<RagFlowResult<T>> {
+  private async readText(response: Response): Promise<string> {
     const reader = response.body?.getReader()
-    let value: unknown
     let size = 0
     const decoder = new TextDecoder('utf-8', { fatal: true })
     let text = ''
     try {
       if (reader) while (true) {
-        const part = await reader.read()
+        const part = await reader.read().catch(error => {
+          if (error instanceof RagFlowApiError) throw error
+          throw new RagFlowApiError('REQUEST_FAILED', response.status)
+        })
         if (part.done) break
         size += part.value.byteLength
-        if (size > this.maxBytes) throw new RagFlowApiError('RESPONSE_TOO_LARGE', response.status)
+        if (this.maxBytes && size > this.maxBytes) throw new RagFlowApiError('RESPONSE_TOO_LARGE', response.status)
         text += decoder.decode(part.value, { stream: true })
       }
-      value = JSON.parse(text + decoder.decode())
+      return text + decoder.decode()
     } catch (error) {
       await reader?.cancel().catch(() => undefined)
       if (error instanceof RagFlowApiError) throw error
       throw new RagFlowApiError('INVALID_JSON_RESPONSE', response.status)
     } finally { reader?.releaseLock() }
-    if (!value || typeof value !== 'object' || Array.isArray(value) || !Number.isSafeInteger((value as { code?: unknown }).code)) throw new RagFlowApiError('INVALID_API_RESPONSE', response.status)
+  }
+
+  private async envelope<T>(response: Response, path: string, upload: boolean, openAI = false): Promise<RagFlowResult<T>> {
+    const text = await this.readText(response)
+    let value: unknown
+    try {
+      value = parseBody(text, path, response.status)
+    } catch (error) {
+      if (error instanceof RagFlowApiError) throw error
+      throw new RagFlowApiError('INVALID_JSON_RESPONSE', response.status, { response: text })
+    }
+    if (openAI && Array.isArray((value as { choices?: unknown })?.choices)) return value as RagFlowResult<T>
+    if (!value || typeof value !== 'object' || Array.isArray(value) || !Number.isSafeInteger((value as { code?: unknown }).code)) throw new RagFlowApiError('INVALID_API_RESPONSE', response.status, { response: value })
     const code = (value as { code: number }).code
-    if (code !== 0) throw new RagFlowApiError(code, response.status)
+    if (code !== 0) {
+      const ids = upload ? uploadedIds((value as { data?: unknown }).data) : []
+      throw new RagFlowApiError(code, response.status, { response: value, uploadedDocumentIds: ids.length ? ids : undefined })
+    }
     return value as RagFlowResult<T>
   }
 
-  private async raw(method: string, path: string, body?: unknown, query?: NativeQuery, options: RequestOptions = {}): Promise<Response> {
+  private async raw(method: string, path: string, body?: unknown, query?: NativeQuery, options: RequestOptions = {}, streaming = false): Promise<Response> {
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs)
+    const timer = this.timeoutMs ? setTimeout(() => controller.abort(), this.timeoutMs) : undefined
     const signal = AbortSignal.any([controller.signal, ...(options.signal ? [options.signal] : [])])
     const failure = () => new RagFlowApiError(options.signal?.aborted ? 'REQUEST_CANCELLED' : controller.signal.aborted ? 'REQUEST_TIMEOUT' : 'REQUEST_FAILED')
     let response: Response
@@ -107,16 +168,23 @@ export class NativeTransport {
         if (Array.isArray(value)) for (const item of value) url.searchParams.append(name, item)
         else url.searchParams.set(name, String(value))
       }
-      const headers = new Headers({ authorization: `Bearer ${key.trim()}`, accept: 'application/json' })
+      const headers = new Headers({ authorization: `Bearer ${key.trim()}`, accept: streaming ? 'text/event-stream' : 'application/json' })
       const multipart = body instanceof FormData
       if (body !== undefined && !multipart) headers.set('content-type', 'application/json')
       response = await fetch(url, { method, headers, signal, redirect: 'manual', ...(body === undefined ? {} : { body: multipart ? body : JSON.stringify(body) }) })
       if (!response.ok) {
-        await response.body?.cancel()
-        throw new RagFlowApiError(response.status >= 300 && response.status < 400 ? 'REDIRECT_REJECTED' : `HTTP_${response.status}`, response.status)
+        if (response.status >= 300 && response.status < 400) {
+          await response.body?.cancel()
+          throw new RagFlowApiError('REDIRECT_REJECTED', response.status)
+        }
+        const text = await this.readText(response)
+        let details: unknown = text
+        try { details = JSON.parse(text) } catch { /* A proxy may return plain text. */ }
+        throw new RagFlowApiError(`HTTP_${response.status}`, response.status, { response: details })
       }
     } catch (error) {
       clearTimeout(timer)
+      if (signal.aborted) throw failure()
       if (error instanceof RagFlowApiError) throw error
       throw failure()
     }

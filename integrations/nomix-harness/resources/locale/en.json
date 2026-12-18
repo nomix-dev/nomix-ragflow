@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Nomix RAGFlow Knowledge",
-    "description": "Bundles knowledge tools, a Gateway provider, session identity and a shared knowledge service for Nomix Harness."
+    "title": "RAGFlow Knowledge",
+    "description": "Search and manage datasets, documents and chunks through the native RAGFlow API."
   }
 }

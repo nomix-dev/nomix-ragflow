@@ -6,7 +6,7 @@
   },
   "include": [
     "src/**/*.ts",
-    "packages/**/*.ts"
+    "plugin/**/*.ts"
   ],
   "exclude": [
     "tests/**/*.ts"

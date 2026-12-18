@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { evaluatePluginCompatibility } from '@nomix-ai/nomix-harness/plugin/app-boot'
 import { describe, expect, it } from 'vitest'
 import sharp from 'sharp'
@@ -36,7 +36,7 @@ describe('Harness plugin distribution requirements', () => {
     })).rejects.toThrow('missing packed locale')
   })
 
-  it.each(['', 'plugin/', 'gateway-provider/', 'business-identity/', 'service/'])('rejects missing display exports for %s', async entry => {
+  it.each(['', 'plugin/'])('rejects missing display exports for %s', async entry => {
     for (const suffix of ['icon', 'locale/*.json']) {
       const invalid = structuredClone(manifest)
       delete invalid.exports[`./${entry}${suffix}`]
@@ -64,9 +64,9 @@ describe('Harness plugin distribution requirements', () => {
     await expect(assertPluginManifest(manifest, path => path.endsWith('.svg') ? png : readResource(path))).rejects.toThrow('SVG format')
   })
 
-  it('shares Harness in every workspace and keeps the lockfile aligned', () => {
+  it('shares Harness with the host and keeps the lockfile aligned', () => {
     const lock = JSON.parse(readResource('package-lock.json'))
-    for (const directory of ['', ...readdirSync(new URL('packages/', root)).map(name => `packages/${name}/`)]) {
+    for (const directory of ['']) {
       const pkg = JSON.parse(readResource(`${directory}package.json`))
       expect(pkg.dependencies?.[harness]).toBeUndefined()
       expect(pkg.peerDependencies[harness]).toBe('0.2.12')

@@ -1,0 +1,4 @@
+- insert:
+    - id: knowledge
+      name: '@nomix-ai/nomix-ragflow/plugin'
+      disabled: true
