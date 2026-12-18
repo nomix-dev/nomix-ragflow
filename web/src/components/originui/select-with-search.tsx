@@ -28,11 +28,14 @@ import {
   PopoverTrigger,
 } from '@/components/ui/popover';
 import { cn } from '@/lib/utils';
-import { RAGFlowSelectOptionType } from '../ui/select';
 import { Separator } from '../ui/separator';
 import { useTranslation } from 'react-i18next';
 
-export type SelectWithSearchOptionType = RAGFlowSelectOptionType & {
+export type SelectWithSearchOptionType = {
+  label: ReactNode;
+  value: string;
+  disabled?: boolean;
+  icon?: ReactNode;
   description?: ReactNode;
 };
 
@@ -40,6 +43,7 @@ export type SelectWithSearchFlagOptionType = {
   label: ReactNode;
   value?: string;
   disabled?: boolean;
+  icon?: ReactNode;
   options?: SelectWithSearchOptionType[];
   keywords?: string[];
   description?: ReactNode;
@@ -49,15 +53,28 @@ export type SelectWithSearchFlagProps = {
   options?: SelectWithSearchFlagOptionType[];
   value?: string;
   onChange?(value: string): void;
+  // Return false to activate the trigger without opening the popover.
+  onTriggerClick?(): boolean | void;
   triggerClassName?: string;
+  triggerId?: string;
   allowClear?: boolean;
   disabled?: boolean;
   placeholder?: string;
   emptyData?: string;
   allowCustomValue?: boolean;
+  // Always show the search input even with few options
+  alwaysShowSearch?: boolean;
+  // Show only the selected option's icon in the trigger instead of its label
+  onlyShowSelectedIcon?: boolean;
   // Return false to veto selecting the custom value on Enter
   onNoMatchEnter?(searchValue: string): boolean | void;
   disableAutoSelectOnEnter?: boolean;
+  // Custom display for a value matching no option (e.g. the referenced entity
+  // was deleted or is inaccessible). Opt-in: without it the raw value shows.
+  renderMissingValue?: (value: string) => ReactNode;
+  // While true, an unmatched value is treated as not-yet-loaded instead of
+  // missing, so the missing-value display doesn't flash before options arrive.
+  loading?: boolean;
   testId?: string;
   optionTestIdPrefix?: string;
 };
@@ -69,20 +86,20 @@ function filterFn(value: string, search: string, keywords?: string[]) {
   return 0;
 }
 
-function findLabelWithoutOptions(
+function findOptionWithoutOptions(
   options: SelectWithSearchFlagOptionType[],
   value: string,
 ) {
-  return options.find((opt) => opt.value === value)?.label || '';
+  return options.find((opt) => opt.value === value);
 }
 
-function findLabelWithOptions(
+function findOptionWithOptions(
   options: SelectWithSearchFlagOptionType[],
   value: string,
 ) {
   return options
     .map((group) => group?.options?.find((item) => item.value === value))
-    .filter(Boolean)[0]?.label;
+    .filter(Boolean)[0];
 }
 
 function hasMatchingOptions(
@@ -123,15 +140,21 @@ export const SelectWithSearch = forwardRef<
     {
       value: val = '',
       onChange,
+      onTriggerClick,
       options = [],
       triggerClassName,
+      triggerId,
       allowClear = false,
       disabled = false,
       placeholder,
       emptyData,
       allowCustomValue = false,
+      alwaysShowSearch = false,
+      onlyShowSelectedIcon = false,
       onNoMatchEnter,
       disableAutoSelectOnEnter = false,
+      renderMissingValue,
+      loading = false,
       testId,
       optionTestIdPrefix,
     },
@@ -145,11 +168,11 @@ export const SelectWithSearch = forwardRef<
     const [value, setValue] = useState<string>('');
     const [searchValue, setSearchValue] = useState<string>('');
 
-    const selectLabel = useMemo(() => {
+    const selectedOption = useMemo(() => {
       if (options.every((x) => x.options === undefined)) {
-        return findLabelWithoutOptions(options, value);
+        return findOptionWithoutOptions(options, value);
       } else if (options.every((x) => Array.isArray(x.options))) {
-        return findLabelWithOptions(options, value);
+        return findOptionWithOptions(options, value);
       } else {
         // Some have options, some don't
         const optionsWithOptions = options.filter((x) =>
@@ -159,16 +182,23 @@ export const SelectWithSearch = forwardRef<
           (x) => x.options === undefined,
         );
 
-        const label = findLabelWithOptions(optionsWithOptions, value);
-        if (label) {
-          return label;
+        const option = findOptionWithOptions(optionsWithOptions, value);
+        if (option) {
+          return option;
         }
-        return findLabelWithoutOptions(optionsWithoutOptions, value);
+        return findOptionWithoutOptions(optionsWithoutOptions, value);
       }
     }, [options, value]);
 
+    const selectLabel = selectedOption?.label;
+
+    // Mirrors TreeSelect: an unmatched value means the referenced option is
+    // gone — unless options may simply not have loaded yet.
+    const missingValue =
+      value && !selectedOption && !loading ? value : undefined;
+
     const showSearch = useMemo(() => {
-      if (allowCustomValue) {
+      if (allowCustomValue || alwaysShowSearch) {
         return true;
       }
       if (Array.isArray(options) && options.length > 5) {
@@ -181,7 +211,7 @@ export const SelectWithSearch = forwardRef<
         return optionsNum > 5;
       }
       return false;
-    }, [allowCustomValue, options]);
+    }, [allowCustomValue, alwaysShowSearch, options]);
 
     const hasCustomSearchValue = useMemo(() => {
       const customValue = searchValue.trim();
@@ -196,6 +226,16 @@ export const SelectWithSearch = forwardRef<
       );
       return !values.includes(customValue);
     }, [allowCustomValue, options, searchValue]);
+
+    const handleTriggerClick: MouseEventHandler<HTMLButtonElement> =
+      useCallback(
+        (event) => {
+          if (onTriggerClick?.() === false) {
+            event.preventDefault();
+          }
+        },
+        [onTriggerClick],
+      );
 
     const handleSelect = useCallback(
       (val: string) => {
@@ -243,24 +283,33 @@ export const SelectWithSearch = forwardRef<
       <Popover open={open} onOpenChange={setOpen}>
         <PopoverTrigger asChild>
           <Button
-            id={id}
+            id={triggerId ?? id}
             variant="outline"
             role="combobox"
             aria-expanded={open}
+            onClick={handleTriggerClick}
             ref={ref}
             disabled={disabled}
             data-testid={testId}
             className={cn(
-              '!bg-bg-input hover:bg-background border-border-button w-full  justify-between px-3 font-normal outline-offset-0 outline-none focus-visible:outline-[3px] [&_svg]:pointer-events-auto group',
+              'rounded-2xl !bg-bg-input hover:bg-background border-border-button w-full  justify-between px-3 font-normal outline-offset-0 outline-none focus-visible:outline-[3px] [&_svg]:pointer-events-auto group',
               triggerClassName,
             )}
           >
-            {selectLabel || value ? (
-              <span className="flex min-w-0 options-center gap-2 truncate">
-                {selectLabel || value}
+            {missingValue && renderMissingValue ? (
+              <span className="flex min-w-0 items-center gap-2 truncate text-text-primary">
+                {renderMissingValue(missingValue)}
+              </span>
+            ) : selectLabel || value ? (
+              <span className="flex min-w-0 options-center gap-2 truncate text-text-primary">
+                {onlyShowSelectedIcon && selectedOption?.icon
+                  ? selectedOption.icon
+                  : selectLabel || value}
               </span>
             ) : (
-              <span className="text-text-disabled">{resolvedPlaceholder}</span>
+              <span className="min-w-0 flex-1 truncate text-left text-text-disabled">
+                {resolvedPlaceholder}
+              </span>
             )}
             <div className="flex items-center justify-between">
               {value && allowClear && (
@@ -284,7 +333,7 @@ export const SelectWithSearch = forwardRef<
           </Button>
         </PopoverTrigger>
         <PopoverContent
-          className="border-border-button w-full min-w-[var(--radix-popper-anchor-width)] p-0"
+          className="rounded-2xl border-border-button w-full min-w-[var(--radix-popper-anchor-width)] p-0"
           align="start"
         >
           <Command className="p-5" filter={filterFn}>
@@ -295,7 +344,7 @@ export const SelectWithSearch = forwardRef<
                     ? t('common.searchOrEnterToAdd') + '...'
                     : t('common.search') + '...'
                 }
-                className=" placeholder:text-text-disabled"
+                className="placeholder:text-text-disabled"
                 value={searchValue}
                 onValueChange={setSearchValue}
                 onKeyDown={handleInputKeyDown}
@@ -337,21 +386,28 @@ export const SelectWithSearch = forwardRef<
                               ? [option.label]
                               : []
                           }
-                          onSelect={handleSelect}
+                          // cmdk trims the item value and hands the trimmed
+                          // string to onSelect, which turns whitespace-only
+                          // values (Tab, Space, line break) into ''. Select the
+                          // option's own value instead.
+                          onSelect={() => handleSelect(option.value)}
                           data-testid={
                             optionTestIdPrefix && option.value
                               ? `${optionTestIdPrefix}${option.value}`
                               : 'combobox-option'
                           }
                           className={cn(
-                            "relative flex flex-col min-h-10 data-[selected='true']:bg-card-soft",
+                            "relative flex flex-col min-h-10 pr-8 data-[selected='true']:bg-card-soft",
                             option.description
                               ? 'items-start gap-1'
                               : 'justify-center items-start',
                             value === option.value ? 'bg-bg-card' : '',
                           )}
                         >
-                          <span className="leading-none">{option.label}</span>
+                          <span className="flex items-center gap-2 leading-none">
+                            {option.icon}
+                            {option.label}
+                          </span>
                           {option.description && (
                             <span className="text-text-secondary text-xs leading-none">
                               {option.description}
@@ -377,14 +433,16 @@ export const SelectWithSearch = forwardRef<
                         group.keywords ??
                         (typeof group.label === 'string' ? [group.label] : [])
                       }
-                      onSelect={handleSelect}
+                      onSelect={(selected) =>
+                        handleSelect(group.value ?? selected)
+                      }
                       data-testid={
                         optionTestIdPrefix && group.value
                           ? `${optionTestIdPrefix}${group.value}`
                           : 'combobox-option'
                       }
                       className={cn(
-                        "relative flex flex-col min-h-10 mb-1 data-[selected='true']:bg-card-soft",
+                        "relative flex flex-col min-h-10 mb-1 pr-8 data-[selected='true']:bg-card-soft",
                         group.description
                           ? 'items-start gap-1'
                           : 'justify-center items-start',
@@ -393,7 +451,10 @@ export const SelectWithSearch = forwardRef<
                         },
                       )}
                     >
-                      <span className="leading-none">{group.label}</span>
+                      <span className="flex items-center gap-2 leading-none">
+                        {group.icon}
+                        {group.label}
+                      </span>
                       {group.description && (
                         <span className="text-text-secondary text-xs leading-none">
                           {group.description}

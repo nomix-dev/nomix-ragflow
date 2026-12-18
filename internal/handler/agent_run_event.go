@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"ragflow/internal/agent/canvas"
+	"ragflow/internal/utility"
 )
 
 func agentRunEventMessage(ev canvas.RunEvent, fallback string) string {
@@ -35,6 +36,14 @@ func agentRunEventMessage(ev canvas.RunEvent, fallback string) string {
 		return message
 	}
 	return fallback
+}
+
+func convertAgentRunErrorToMessage(ev canvas.RunEvent) canvas.RunEvent {
+	ev.Type = "message"
+	ev.Data = utility.MustJSON(map[string]string{
+		"content": agentRunEventMessage(ev, "Agent run failed."),
+	})
+	return ev
 }
 
 func agentWaitingForUser(ev canvas.RunEvent) canvas.WaitingForUserEvent {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"ragflow/internal/ingestion/component/knowledge_compiler/common"
+	"ragflow/internal/ingestion/component/progress"
 )
 
 func TestReduceExtracts_MergesProvenance(t *testing.T) {
@@ -31,6 +32,69 @@ func TestReduceExtracts_MergesProvenance(t *testing.T) {
 	}
 	if len(reduced.Claims) != 2 {
 		t.Fatalf("claims=%d, want 2", len(reduced.Claims))
+	}
+}
+
+func TestRunPlan_EntityModeBuildsPagesFromReducedExtract(t *testing.T) {
+	p := &wikiPipeline{
+		ctx: context.Background(),
+		reduced: wikiExtract{
+			Entities: []wikiEntity{{
+				Name:           "刘备",
+				Type:           "person",
+				Aliases:        []string{"玄德"},
+				SourceChunkIDs: []string{"c1"},
+			}},
+			Concepts: []wikiConcept{{
+				Term:           "三国演义",
+				Definition:     "历史小说",
+				SourceChunkIDs: []string{"c2"},
+			}},
+			Claims: []wikiClaim{
+				{Subject: "刘备", SourceChunkIDs: []string{"c1"}},
+				{Subject: "三国演义", SourceChunkIDs: []string{"c2"}},
+			},
+			Relations: []wikiRelation{{From: "刘备", To: "三国演义", Type: "appears_in"}},
+			Topics: []wikiTopic{
+				{Path: "历史/人物", SourceChunkIDs: []string{"c1"}},
+				{Path: "历史/作品", SourceChunkIDs: []string{"c2"}},
+			},
+		},
+		docID: "doc-1",
+	}
+
+	plan, err := p.runPlan()
+	if err != nil {
+		t.Fatalf("runPlan err = %v", err)
+	}
+	if len(plan.Pages) != 2 {
+		t.Fatalf("plan pages = %d, want 2", len(plan.Pages))
+	}
+	bySlug := make(map[string]wikiPlanPage, len(plan.Pages))
+	for _, page := range plan.Pages {
+		bySlug[page.Slug] = page
+	}
+
+	entityPage, ok := bySlug["entity/person/刘备"]
+	if !ok {
+		t.Fatalf("entity page missing: %#v", plan.Pages)
+	}
+	if entityPage.Title != "刘备" || entityPage.PageType != "entity" || entityPage.Topic != "历史/人物" {
+		t.Fatalf("entity page metadata = %#v", entityPage)
+	}
+	if !slices.Equal(entityPage.EntityNames, []string{"刘备", "玄德"}) {
+		t.Fatalf("entity page names = %#v", entityPage.EntityNames)
+	}
+	if !slices.Equal(entityPage.RelatedKB, []string{"concept/三国演义"}) {
+		t.Fatalf("entity related pages = %#v", entityPage.RelatedKB)
+	}
+
+	conceptPage, ok := bySlug["concept/三国演义"]
+	if !ok {
+		t.Fatalf("concept page missing: %#v", plan.Pages)
+	}
+	if conceptPage.Topic != "历史/作品" || !slices.Equal(conceptPage.RelatedKB, []string{"entity/person/刘备"}) {
+		t.Fatalf("concept page metadata = %#v", conceptPage)
 	}
 }
 
@@ -101,28 +165,6 @@ func TestPackWikiPlanBatches_SplitsLargeInput(t *testing.T) {
 	}
 }
 
-// TestWikiMapMaxTokens_OutputBudgetTracksInputBudget locks the input/output
-// budget coupling: the extraction MaxTokens must leave at least the whole
-// wikiMapTokenBudget input budget of headroom and, with a roomy model, give the
-// output the rest of the context window after the batch's input is reserved.
-func TestWikiMapMaxTokens_OutputBudgetTracksInputBudget(t *testing.T) {
-	// Unknown model context -> default window (DefaultLLMContextLength). Output
-	// gets the whole window minus the input budget.
-	got := wikiMapMaxTokens(0)
-	if want := common.DefaultLLMContextLength - wikiMapTokenBudget; got != want {
-		t.Fatalf("wikiMapMaxTokens(0) = %d, want %d", got, want)
-	}
-	// A model window that barely fits one batch must still grant at least the
-	// input budget of output space (never starve the output).
-	if got := wikiMapMaxTokens(2048); got != wikiMapTokenBudget {
-		t.Fatalf("wikiMapMaxTokens(2048) = %d, want %d (floor at input budget)", got, wikiMapTokenBudget)
-	}
-	// A roomy model: output = window - input budget.
-	if got := wikiMapMaxTokens(16384); got != 16384-wikiMapTokenBudget {
-		t.Fatalf("wikiMapMaxTokens(16384) = %d, want %d", got, 16384-wikiMapTokenBudget)
-	}
-}
-
 func TestRunMapBatches_PreservesBatchOrderWithSubmitter(t *testing.T) {
 	previous := batchSubmitter
 	defer SetBatchSubmitter(previous)
@@ -153,7 +195,7 @@ func TestRunMapBatches_PreservesBatchOrderWithSubmitter(t *testing.T) {
 		{{ID: "fast-1", Text: "fast-1"}},
 		{{ID: "fast-2", Text: "fast-2"}},
 	}
-	got, err := runMapBatches(context.Background(), batches, func(batch []common.Chunk) (wikiExtract, error) {
+	got, err := runMapBatches(context.Background(), batches, progress.Window{}, func(batch []common.Chunk) (wikiExtract, error) {
 		if batch[0].ID == "slow" {
 			time.Sleep(25 * time.Millisecond)
 		}
@@ -230,6 +272,17 @@ func TestNormalizeWikiPlanPagesDoesNotUseEntityTitleAsTopic(t *testing.T) {
 }
 
 type topicPathEmbedStub struct{}
+
+func TestAssignWikiProductVectorsRejectsMismatch(t *testing.T) {
+	products := []common.Product{{Content: "first"}, {Content: "second"}}
+	err := assignWikiProductVectors(products, [][]float32{{1, 0}})
+	if err == nil {
+		t.Fatal("expected an error when the embedding count does not match products")
+	}
+	if products[0].Vector != nil || products[1].Vector != nil {
+		t.Fatalf("products were partially assigned after mismatch: %#v", products)
+	}
+}
 
 func (topicPathEmbedStub) Encode(_ context.Context, texts []string) ([][]float32, error) {
 	out := make([][]float32, len(texts))
@@ -561,26 +614,11 @@ func TestReconcilePlanPage_LowScoreSkipsLLM(t *testing.T) {
 	}
 }
 
-func TestMergeWikiPageContent_PreservesShortExistingPage(t *testing.T) {
-	p := &wikiPipeline{
-		ctx: context.Background(),
-		deps: common.Deps{
-			Chat: reconcileChatStub{resp: "# Alpha\n\nAlpha launched a new process in 2026.\n"},
-		},
-	}
-	merged, err := p.mergeWikiPageContent(
-		"# Alpha\n\nExisting fact.\n",
-		"# Alpha\n\nAlpha launched a new process in 2026.\n",
-		"entity/alpha",
-	)
-	if err != nil {
-		t.Fatalf("mergeWikiPageContent err = %v", err)
-	}
-	if !strings.Contains(merged, "Existing fact.") {
-		t.Fatalf("merged page dropped existing content: %q", merged)
-	}
-	if !strings.Contains(merged, "Alpha launched a new process in 2026.") {
-		t.Fatalf("merged page dropped incoming content: %q", merged)
+func TestDeduplicateMarkdownBlocksKeepsCodeFencesIntact(t *testing.T) {
+	input := "# Alpha\n\nRepeated fact.\n\nRepeated fact.\n\n```text\nline one\n\nline two\n```\n\n```text\nline one\n\nline two\n```"
+	want := "# Alpha\n\nRepeated fact.\n\n```text\nline one\n\nline two\n```"
+	if got := common.DeduplicateMarkdownBlocks(input); got != want {
+		t.Fatalf("DeduplicateMarkdownBlocks() = %q, want %q", got, want)
 	}
 }
 
@@ -670,5 +708,31 @@ func TestEntityPageSlugIncludesType(t *testing.T) {
 func TestCosine32RejectsDifferentDimensions(t *testing.T) {
 	if got := cosine32([]float32{1}, []float32{1, 1}); got != 0 {
 		t.Fatalf("cosine32 unequal dimensions = %v, want 0", got)
+	}
+}
+
+func TestAssembleWikiPageEvidence_UnicodeWordBoundary(t *testing.T) {
+	subjects := func(plan wikiPlanPage, claims []wikiClaim) []string {
+		var out []string
+		for _, ev := range assembleWikiPageEvidence(plan, claims, nil, nil) {
+			out = append(out, ev.Subject)
+		}
+		return out
+	}
+	claims := []wikiClaim{
+		{Statement: "发布于2023年。", Subject: "华为 Mate 60", SourceChunkIDs: []string{"c1"}},
+		{Statement: "总部在深圳。", Subject: "华为（中国）", SourceChunkIDs: []string{"c2"}},
+		{Statement: "是另一家公司。", Subject: "华为公司", SourceChunkIDs: []string{"c3"}},
+		{Statement: "是一款手机。", Subject: "华为Mate手机", SourceChunkIDs: []string{"c4"}},
+		{Statement: "Alpha ships it.", Subject: "Alpha Corp", SourceChunkIDs: []string{"c5"}},
+	}
+	if got := subjects(wikiPlanPage{Title: "华为", EntityNames: []string{"华为"}}, claims); !reflect.DeepEqual(got, []string{"华为 Mate 60", "华为（中国）"}) {
+		t.Fatalf("华为 evidence subjects = %q", got)
+	}
+	if got := subjects(wikiPlanPage{Title: "Mate", EntityNames: []string{"Mate"}}, claims); !reflect.DeepEqual(got, []string{"华为 Mate 60"}) {
+		t.Fatalf("Mate evidence subjects = %q", got)
+	}
+	if got := subjects(wikiPlanPage{Title: "Alpha", EntityNames: []string{"Alpha"}}, claims); !reflect.DeepEqual(got, []string{"Alpha Corp"}) {
+		t.Fatalf("Alpha evidence subjects = %q", got)
 	}
 }

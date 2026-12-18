@@ -31,12 +31,18 @@ import {
 import { Separator } from '@/components/ui/separator';
 import { cn } from '@/lib/utils';
 import { t } from 'i18next';
-import { isEmpty } from 'lodash';
+import { isEmpty, isEqual } from 'lodash';
 
 export type MultiSelectOptionType = {
   label: React.ReactNode;
   value: string;
   disabled?: boolean;
+  /**
+   * When true, the option is always selected and cannot be deselected.
+   * Unlike `disabled`, locked options are included in "Select All" and
+   * preserved when clearing.
+   */
+  locked?: boolean;
   suffix?: React.ReactNode;
   icon?: React.ComponentType<{ className?: string }>;
 };
@@ -120,9 +126,9 @@ const multiSelectVariants = cva(
     variants: {
       variant: {
         default:
-          'border-foreground/10 text-foreground bg-card hover:bg-card/80',
+          'border-foreground/10 text-foreground bg-bg-card hover:bg-[color-mix(in_srgb,var(--bg-card)_80%,transparent)]',
         secondary:
-          'border-foreground/10 bg-secondary text-secondary-foreground hover:bg-secondary/80',
+          'border-foreground/10 bg-bg-card text-text-primary hover:bg-border-button',
         destructive:
           'border-transparent bg-destructive text-destructive-foreground hover:bg-destructive/80',
         inverted: 'inverted',
@@ -249,10 +255,13 @@ export const MultiSelect = React.forwardRef<
     const triggerId = React.useId();
 
     React.useEffect(() => {
-      if (isEmpty(selectedValues) && !isEmpty(props.value)) {
-        setSelectedValues(props.value as string[]);
+      if (props.value === undefined) return;
+      const nextValue = Array.isArray(props.value) ? props.value : [];
+      if (!isEqual(selectedValues, nextValue)) {
+        setSelectedValues(nextValue);
       }
-    }, [props.value, selectedValues]);
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [props.value]);
 
     React.useEffect(() => {
       if (
@@ -288,23 +297,36 @@ export const MultiSelect = React.forwardRef<
       );
     }, [flatOptions]);
 
-    const preserveDisabledValues = React.useCallback(
-      (values: string[]) => {
-        const disabledSelectedValues = selectedValues.filter((value) =>
-          disabledValueSet.has(value),
-        );
+    const lockedValueSet = React.useMemo(() => {
+      return new Set(
+        flatOptions
+          .filter((option) => option.locked)
+          .map((option) => option.value),
+      );
+    }, [flatOptions]);
 
-        return Array.from(
-          new Set<string>([...disabledSelectedValues, ...values]),
-        );
-      },
-      [disabledValueSet, selectedValues],
-    );
+    const selectableValues = React.useMemo(() => {
+      return flatOptions
+        .filter((option) => !option.disabled || option.locked)
+        .map((option) => option.value);
+    }, [flatOptions]);
 
-    const canRemoveValue = React.useCallback(
-      (value: string) => !disabledValueSet.has(value),
-      [disabledValueSet],
-    );
+    const allSelectableSelected =
+      selectableValues.length > 0 &&
+      selectableValues.every((value) => selectedValues.includes(value));
+
+    // A disabled option can't be picked in the dropdown, but a value that is
+    // already selected must stay removable — e.g. a knowledge base that had
+    // chunks when it was picked may have been emptied since.
+    // Locked options cannot be removed.
+    const removeValue = (value: string) => {
+      if (lockedValueSet.has(value)) {
+        return;
+      }
+      const newSelectedValues = selectedValues.filter((v) => v !== value);
+      setSelectedValues(newSelectedValues);
+      onValueChange(newSelectedValues);
+    };
 
     const handleInputKeyDown = (
       event: React.KeyboardEvent<HTMLInputElement>,
@@ -313,16 +335,7 @@ export const MultiSelect = React.forwardRef<
         setIsPopoverOpen(true);
       } else if (event.key === 'Backspace' && !event.currentTarget.value) {
         const newSelectedValues = [...selectedValues];
-        const removableIndex = [...newSelectedValues]
-          .reverse()
-          .findIndex((value) => canRemoveValue(value));
-        if (removableIndex < 0) {
-          return;
-        }
-        newSelectedValues.splice(
-          newSelectedValues.length - 1 - removableIndex,
-          1,
-        );
+        newSelectedValues.pop();
         setSelectedValues(newSelectedValues);
         onValueChange(newSelectedValues);
       }
@@ -330,6 +343,10 @@ export const MultiSelect = React.forwardRef<
 
     const toggleOption = (option: string) => {
       if (disabledValueSet.has(option)) {
+        return;
+      }
+      // Locked options cannot be deselected
+      if (lockedValueSet.has(option) && selectedValues.includes(option)) {
         return;
       }
 
@@ -341,9 +358,12 @@ export const MultiSelect = React.forwardRef<
     };
 
     const handleClear = () => {
-      const nextValues = preserveDisabledValues([]);
-      setSelectedValues(nextValues);
-      onValueChange(nextValues);
+      // Keep locked options that are currently selected
+      const lockedSelectedValues = selectedValues.filter((value) =>
+        lockedValueSet.has(value),
+      );
+      setSelectedValues(lockedSelectedValues);
+      onValueChange(lockedSelectedValues);
     };
 
     const handleTogglePopover = () => {
@@ -351,22 +371,17 @@ export const MultiSelect = React.forwardRef<
     };
 
     const clearExtraOptions = () => {
-      const newSelectedValues = preserveDisabledValues(
-        selectedValues.slice(0, maxCount),
-      );
+      const newSelectedValues = selectedValues.slice(0, maxCount);
       setSelectedValues(newSelectedValues);
       onValueChange(newSelectedValues);
     };
 
     const toggleAll = () => {
-      if (selectedValues.length === flatOptions.length) {
+      if (allSelectableSelected) {
         handleClear();
       } else {
-        const allValues = preserveDisabledValues(
-          flatOptions.map((option) => option.value),
-        );
-        setSelectedValues(allValues);
-        onValueChange(allValues);
+        setSelectedValues(selectableValues);
+        onValueChange(selectableValues);
       }
     };
 
@@ -388,7 +403,7 @@ export const MultiSelect = React.forwardRef<
             id={triggerId}
             onClick={handleTogglePopover}
             className={cn(
-              'flex w-full p-1 rounded-md border border-border-button min-h-10 h-auto placeholder:text-text-disabled items-center justify-between bg-bg-input focus-visible:bg-bg-input hover:bg-bg-input [&_svg]:pointer-events-auto',
+              'flex w-full p-1 rounded-2xl border border-border-button min-h-10 h-auto placeholder:text-text-disabled items-center justify-between bg-bg-input focus-visible:bg-bg-input hover:bg-bg-input [&_svg]:pointer-events-auto',
               className,
             )}
           >
@@ -437,12 +452,12 @@ export const MultiSelect = React.forwardRef<
                           >
                             {label ?? value}
                           </div>
-                          {canRemoveValue(value) && (
+                          {!lockedValueSet.has(value) && (
                             <XCircle
                               className="h-4 w-4 cursor-pointer"
                               onClick={(event) => {
                                 event.stopPropagation();
-                                toggleOption(value);
+                                removeValue(value);
                               }}
                             />
                           )}
@@ -496,7 +511,7 @@ export const MultiSelect = React.forwardRef<
           </Button>
         </PopoverTrigger>
         <PopoverContent
-          className="w-auto p-0"
+          className="rounded-2xl w-auto min-w-[var(--radix-popover-trigger-width)] p-0"
           align="start"
           onEscapeKeyDown={() => setIsPopoverOpen(false)}
           onFocusOutside={(event) => event.preventDefault()}
@@ -529,7 +544,7 @@ export const MultiSelect = React.forwardRef<
                     <div
                       className={cn(
                         'mr-2 flex h-4 w-4 items-center justify-center rounded-sm border border-primary',
-                        selectedValues.length === flatOptions.length
+                        allSelectableSelected
                           ? 'bg-primary text-primary-foreground'
                           : 'opacity-50 [&_svg]:invisible',
                       )}

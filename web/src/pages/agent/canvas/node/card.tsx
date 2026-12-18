@@ -1,4 +1,5 @@
-import LLMLabel from '@/components/llm-select/llm-label';
+import { ModelTypeMap } from '@/components/model-tree-select';
+import { ModelReferenceLabel } from '@/ee/components/model-reference-label';
 import { Button } from '@/components/ui/button';
 import {
   Card,
@@ -17,11 +18,19 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { useFetchAllAddedModels } from '@/hooks/use-llm-request';
+import {
+  useCompilationTemplateGroupOptions,
+  useCompilationTemplateGroupValidIds,
+} from '@/hooks/use-compilation-template-group-request';
+import {
+  ModelResourceAccessUserIdContext,
+  useModelValidIds,
+} from '@/hooks/use-llm-request';
 import { cn } from '@/lib/utils';
-import { parseModelValue } from '@/utils/llm-util';
-import { PropsWithChildren, useMemo } from 'react';
-import { useOwnerTenantId } from '../../context';
+import { TriangleAlert } from 'lucide-react';
+import { PropsWithChildren, useContext } from 'react';
+import { useTranslation } from 'react-i18next';
+import { useResourceTenantId } from '../../context';
 
 export function CardWithForm() {
   return (
@@ -81,35 +90,89 @@ export function LabelCard({ children, className, ...props }: LabelCardProps) {
   );
 }
 
-export function LLMLabelCard({ llmId }: { llmId?: string }) {
-  const ownerTenantId = useOwnerTenantId();
-  const { data: allAddedModels } = useFetchAllAddedModels(
-    undefined,
-    ownerTenantId,
+export function LLMLabelCard({
+  llmId,
+  modelTypes = ModelTypeMap.llm_id,
+}: {
+  llmId?: string;
+  modelTypes?: string[];
+}) {
+  const resourceTenantId = useResourceTenantId();
+  const { t } = useTranslation();
+  // Validity is checked against the canvas owner's models: a shared canvas
+  // runs with the owner's models, while an imported dsl.json makes the
+  // importer the owner — anything else is flagged. Gated on isFetched so a
+  // slow list never flashes a false error state. The display name likewise
+  // resolves through the owner's list.
+  const { validIds, isFetched, getPendingMessage } = useModelValidIds(
+    modelTypes,
+    resourceTenantId,
   );
 
-  const isValidLlm = useMemo(() => {
-    if (!llmId) return false;
-
-    const parsed = parseModelValue(llmId);
-    if (parsed) {
-      return allAddedModels.some(
-        (m) =>
-          m.name === parsed.model_name &&
-          m.instance_name === parsed.model_instance &&
-          m.provider_name === parsed.model_provider,
-      );
-    }
-
-    // value is a plain model_id rather than the composite string
-    return allAddedModels.some((m) => m.model_id === llmId);
-  }, [allAddedModels, llmId]);
+  const pendingMessage = llmId ? getPendingMessage?.(llmId) : undefined;
+  const isUnavailable =
+    !!llmId && !pendingMessage && isFetched && !validIds.has(llmId);
+  // An empty model keeps the historical red state; a loading list shows nothing.
+  const isInvalid = llmId ? isUnavailable : true;
 
   return (
     <LabelCard
-      className={isValidLlm ? '' : 'bg-state-error-5 border-state-error border'}
+      className={isInvalid ? 'bg-state-error-5 border-state-error border' : ''}
+      title={
+        pendingMessage ??
+        (isUnavailable ? t('common.modelUnavailable') : undefined)
+      }
     >
-      <LLMLabel value={llmId} ownerTenantId={ownerTenantId}></LLMLabel>
+      <span className="flex items-center gap-1.5">
+        {isUnavailable && (
+          <TriangleAlert className="size-4 shrink-0 text-state-error" />
+        )}
+        <ModelReferenceLabel value={llmId} ownerTenantId={resourceTenantId} />
+      </span>
+    </LabelCard>
+  );
+}
+
+export function CompilationTemplateLabelCard({
+  groupId,
+}: {
+  groupId?: string;
+}) {
+  const { t } = useTranslation();
+  const accessUserId = useContext(ModelResourceAccessUserIdContext);
+  const { options } = useCompilationTemplateGroupOptions(accessUserId);
+  // Validity is checked against the canvas owner's groups: a shared canvas
+  // runs with the owner's groups, while an imported dsl.json makes the
+  // importer the owner — anything else is flagged. Gated on isFetched so a
+  // slow list never flashes a false error state.
+  const { validIds, isFetched } =
+    useCompilationTemplateGroupValidIds(accessUserId);
+
+  const isUnavailable = !!groupId && isFetched && !validIds.has(groupId);
+  const groupName =
+    options.find((option) => option.value === groupId)?.label ?? groupId;
+
+  return (
+    <LabelCard
+      className={cn(
+        'text-text-primary flex justify-between flex-col gap-1',
+        isUnavailable && 'bg-state-error-5 border-state-error border',
+      )}
+      title={
+        isUnavailable
+          ? t('knowledgeConfiguration.compilationTemplateUnavailable')
+          : undefined
+      }
+    >
+      <span className="text-text-secondary">
+        {t('knowledgeConfiguration.compilationTemplate')}
+      </span>
+      <span className="flex items-center gap-1.5">
+        {isUnavailable && (
+          <TriangleAlert className="size-4 shrink-0 text-state-error" />
+        )}
+        <span className="truncate">{groupName}</span>
+      </span>
     </LabelCard>
   );
 }

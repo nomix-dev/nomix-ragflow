@@ -18,6 +18,7 @@ package chunker
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -36,8 +37,8 @@ func TestMergeByTokenSizeFromJSON_ExtendsPDFPositions(t *testing.T) {
 	posB := json.RawMessage(`[[2,15,25,35,45]]`)
 	items := [][]schema.ChunkDoc{
 		{
-			{Text: "alpha", DocType: "text", CKType: "text", TKNums: intPtr(5), PDFPositions: posA},
-			{Text: "beta", DocType: "text", CKType: "text", TKNums: intPtr(5), PDFPositions: posB},
+			{Text: "alpha", DocType: "text", TKNums: intPtr(5), PDFPositions: posA},
+			{Text: "beta", DocType: "text", TKNums: intPtr(5), PDFPositions: posB},
 		},
 	}
 	got := mergeByTokenSizeFromJSON(items, 128, 0)
@@ -61,8 +62,8 @@ func TestMergeByTokenSizeFromJSON_ExtendsPositions(t *testing.T) {
 	posB := json.RawMessage(`[[4,5,6]]`)
 	items := [][]schema.ChunkDoc{
 		{
-			{Text: "a", DocType: "text", CKType: "text", TKNums: intPtr(5), Positions: posA},
-			{Text: "b", DocType: "text", CKType: "text", TKNums: intPtr(5), Positions: posB},
+			{Text: "a", DocType: "text", TKNums: intPtr(5), Positions: posA},
+			{Text: "b", DocType: "text", TKNums: intPtr(5), Positions: posB},
 		},
 	}
 	got := mergeByTokenSizeFromJSON(items, 128, 0)
@@ -92,7 +93,7 @@ func TestCloneChunkDoc_DeepCopiesPDFPositions(t *testing.T) {
 // TestMergeByTokenSizeFromJSON_PositionsDecodeToMatrix verifies the
 // chunker-side contract for diff 1.4: preserved `positions` must decode
 // (via ChunkDoc.ToMap → decodeStructuredValue) to a [][]float64 matrix so
-// the downstream task-layer processChunkPositions → AddPositions can
+// the downstream task-layer processChunkPositions → addPDFPositions can
 // convert it to page_num_int / top_int / position_int. The coordinate
 // conversion itself lives in internal/ingestion/task (processChunkPositions),
 // not in the chunker.
@@ -101,8 +102,8 @@ func TestMergeByTokenSizeFromJSON_PositionsDecodeToMatrix(t *testing.T) {
 	posB := json.RawMessage(`[[6,7,8,9,10]]`)
 	items := [][]schema.ChunkDoc{
 		{
-			{Text: "a", DocType: "text", CKType: "text", TKNums: intPtr(5), Positions: posA},
-			{Text: "b", DocType: "text", CKType: "text", TKNums: intPtr(5), Positions: posB},
+			{Text: "a", DocType: "text", TKNums: intPtr(5), Positions: posA},
+			{Text: "b", DocType: "text", TKNums: intPtr(5), Positions: posB},
 		},
 	}
 	got := mergeByTokenSizeFromJSON(items, 128, 0)
@@ -143,9 +144,9 @@ func TestMergeByTokenSizeFromJSON_OverlapPrefixCarriesPrevPositions(t *testing.T
 	// first starts a fresh chunk carrying the WHOLE previous chunk as overlap.
 	items := [][]schema.ChunkDoc{
 		{
-			{Text: "alpha", DocType: "text", CKType: "text", TKNums: intPtr(5), PDFPositions: posA},
-			{Text: "beta", DocType: "text", CKType: "text", TKNums: intPtr(5), PDFPositions: posB},
-			{Text: "gamma", DocType: "text", CKType: "text", TKNums: intPtr(5), PDFPositions: posC},
+			{Text: "alpha", DocType: "text", TKNums: intPtr(5), PDFPositions: posA},
+			{Text: "beta", DocType: "text", TKNums: intPtr(5), PDFPositions: posB},
+			{Text: "gamma", DocType: "text", TKNums: intPtr(5), PDFPositions: posC},
 		},
 	}
 	got := mergeByTokenSizeFromJSON(items, 20, 100)
@@ -186,10 +187,10 @@ func TestMergeByTokenSizeFromJSON_OverlapPrefixCarriesPrevPositions(t *testing.T
 // into the overlap prefix; here overlappedPct=20 means the overlap prefix is
 // only the TAIL ~20% of the previous chunk. The coordinates carried must be
 // exactly the previous chunk's tail items whose span intersects that tail --
-// NOT the whole previous chunk. This locks the per-item tail-selection in
-// overlapTailPositions (token.go:832): a regression that carried the entire
-// previous chunk's coordinates (over-inflating the highlight box) or dropped
-// overlap coordinates entirely would both fail this test.
+// NOT the whole previous chunk. This locks the per-item tail-selection now
+// done by overlapTailItems: a regression that carried the entire previous
+// chunk's coordinates (over-inflating the highlight box) or dropped overlap
+// coordinates entirely would both fail this test.
 func TestMergeByTokenSizeFromJSON_PartialOverlapPrefixCarriesOnlyTailPositions(t *testing.T) {
 	posA := json.RawMessage(`[[1,0,10,0,5]]`)
 	posB := json.RawMessage(`[[2,0,20,0,8]]`)
@@ -197,25 +198,25 @@ func TestMergeByTokenSizeFromJSON_PartialOverlapPrefixCarriesOnlyTailPositions(t
 	posD := json.RawMessage(`[[4,0,40,0,16]]`)
 	posE := json.RawMessage(`[[5,0,50,0,20]]`)
 	posF := json.RawMessage(`[[6,0,60,0,24]]`)
-	// 6 single-token items. With chunkTokens=9 (5 item tokens + 4 joinSep "\n"
-	// tokens), items 0..4 merge into one chunk — the re-tokenize guard lets the
-	// joined text fill the cap exactly (9 tokens), and item5 starts a fresh
-	// chunk. Its overlap prefix (overlappedPct=20) is the last ~20% of the
+	// 6 single-token items. The JSON path joins with joinSep="" (no synthetic
+	// "\n"), so the budget is pure item tokens. With chunkTokens=5, items 0..4
+	// merge into one chunk (5 tokens, filling the cap exactly), and item5 starts
+	// a fresh chunk. Its overlap prefix (overlappedPct=20) is the last ~20% of the
 	// 5-item previous chunk's text => only the last item ("e", posE) intersects
 	// the tail. So chunk[1] must carry posE (tail) + posF (own), but NOT
 	// posA/posB/posC/posD. (Texts are single-token so the re-tokenize guard's
 	// actual-count check agrees with the declared TKNums.)
 	items := [][]schema.ChunkDoc{
 		{
-			{Text: "a", DocType: "text", CKType: "text", TKNums: intPtr(1), PDFPositions: posA},
-			{Text: "b", DocType: "text", CKType: "text", TKNums: intPtr(1), PDFPositions: posB},
-			{Text: "c", DocType: "text", CKType: "text", TKNums: intPtr(1), PDFPositions: posC},
-			{Text: "d", DocType: "text", CKType: "text", TKNums: intPtr(1), PDFPositions: posD},
-			{Text: "e", DocType: "text", CKType: "text", TKNums: intPtr(1), PDFPositions: posE},
-			{Text: "f", DocType: "text", CKType: "text", TKNums: intPtr(1), PDFPositions: posF},
+			{Text: "a", DocType: "text", TKNums: intPtr(1), PDFPositions: posA},
+			{Text: "b", DocType: "text", TKNums: intPtr(1), PDFPositions: posB},
+			{Text: "c", DocType: "text", TKNums: intPtr(1), PDFPositions: posC},
+			{Text: "d", DocType: "text", TKNums: intPtr(1), PDFPositions: posD},
+			{Text: "e", DocType: "text", TKNums: intPtr(1), PDFPositions: posE},
+			{Text: "f", DocType: "text", TKNums: intPtr(1), PDFPositions: posF},
 		},
 	}
-	got := mergeByTokenSizeFromJSON(items, 9, 20)
+	got := mergeByTokenSizeFromJSON(items, 5, 20)
 	merged := got[0]
 	if len(merged) != 2 {
 		t.Fatalf("want 2 chunks (5 items merge, 6th starts fresh with partial overlap), got %d", len(merged))
@@ -253,10 +254,9 @@ func TestChunkFromItem_SlicesPositionsAcrossDelimiterPieces(t *testing.T) {
 	it := schema.ChunkDoc{
 		Text:         "AAAA\nBBBB",
 		DocType:      "text",
-		CKType:       "text",
 		PDFPositions: json.RawMessage(`[[1,0,200,0,40]]`),
 	}
-	got := chunkFromItem(it, compileDelimPattern([]string{"`\n`"}))
+	got := chunkFromItem(it, compileDelimPattern([]string{"`\n`"}), false)
 	if len(got) != 2 {
 		t.Fatalf("want 2 delimiter-split pieces, got %d", len(got))
 	}
@@ -265,11 +265,15 @@ func TestChunkFromItem_SlicesPositionsAcrossDelimiterPieces(t *testing.T) {
 	if len(p0) != 1 || len(p1) != 1 {
 		t.Fatalf("single-row input must yield single-row slices: %v / %v", p0, p1)
 	}
-	if p0[0][3] != 0 || math.Abs(p0[0][4]-20) > 1e-9 {
-		t.Errorf("piece 0 bounds = [%v,%v], want [0,20]", p0[0][3], p0[0][4])
+	// The custom ("`\n`") delimiter is DROPPED (Python-compatible split
+	// instruction), so piece 0 is "AAAA" (4 runes) and piece 1 is "BBBB" (4);
+	// the slice is therefore proportional to 4/8 of the box height.
+	wantSplit := 40.0 * 4.0 / 8.0
+	if p0[0][3] != 0 || math.Abs(p0[0][4]-wantSplit) > 1e-9 {
+		t.Errorf("piece 0 bounds = [%v,%v], want [0,%v]", p0[0][3], p0[0][4], wantSplit)
 	}
-	if math.Abs(p1[0][3]-20) > 1e-9 || p1[0][4] != 40 {
-		t.Errorf("piece 1 bounds = [%v,%v], want [20,40]", p1[0][3], p1[0][4])
+	if math.Abs(p1[0][3]-wantSplit) > 1e-9 || p1[0][4] != 40 {
+		t.Errorf("piece 1 bounds = [%v,%v], want [%v,40]", p1[0][3], p1[0][4], wantSplit)
 	}
 }
 
@@ -289,7 +293,6 @@ func TestSplitOversizedText_SlicedPositionsTrackPieceTextShare(t *testing.T) {
 		return schema.ChunkDoc{
 			Text:         text,
 			DocType:      "text",
-			CKType:       "text",
 			TKNums:       intPtr(tokenizeStr(text)),
 			PDFPositions: json.RawMessage(`[[1,10,200,50,80]]`),
 		}
@@ -353,10 +356,9 @@ func TestChunkFromItem_SlicesPositionsIgnoresPositionTags(t *testing.T) {
 	it := schema.ChunkDoc{
 		Text:         "AAAA@@1\t0\t200\t0\t40##\nCCCC",
 		DocType:      "text",
-		CKType:       "text",
 		PDFPositions: json.RawMessage(`[[1,0,200,0,40]]`),
 	}
-	got := chunkFromItem(it, compileDelimPattern([]string{"`\n`"}))
+	got := chunkFromItem(it, compileDelimPattern([]string{"`\n`"}), false)
 	if len(got) != 2 {
 		t.Fatalf("want 2 delimiter-split pieces, got %d", len(got))
 	}
@@ -365,11 +367,15 @@ func TestChunkFromItem_SlicesPositionsIgnoresPositionTags(t *testing.T) {
 	if len(p0) != 1 || len(p1) != 1 {
 		t.Fatalf("single-row input must yield single-row slices: %v / %v", p0, p1)
 	}
-	if math.Abs(p0[0][4]-20) > 1e-9 {
-		t.Errorf("piece 0 bottom = %v, want 20 (tag runes must not shift ratio)", p0[0][4])
+	// The parser tag is excluded from the ratio (removeTag strips it), and the
+	// custom ("`\n`") delimiter is DROPPED, so piece 0 is "AAAA" (4 runes) and
+	// piece 1 is "CCCC" (4); the split is proportional to 4/8 of the box height.
+	wantSplit := 40.0 * 4.0 / 8.0
+	if math.Abs(p0[0][4]-wantSplit) > 1e-9 {
+		t.Errorf("piece 0 bottom = %v, want %v (tag runes excluded, retained delimiter counted)", p0[0][4], wantSplit)
 	}
-	if math.Abs(p1[0][3]-20) > 1e-9 {
-		t.Errorf("piece 1 top = %v, want 20 (tag runes must not shift ratio)", p1[0][3])
+	if math.Abs(p1[0][3]-wantSplit) > 1e-9 {
+		t.Errorf("piece 1 top = %v, want %v (tag runes excluded, retained delimiter counted)", p1[0][3], wantSplit)
 	}
 }
 
@@ -383,7 +389,6 @@ func TestSplitOversizedText_SlicesPositionsIgnoreTags(t *testing.T) {
 	ck := schema.ChunkDoc{
 		Text:         body,
 		DocType:      "text",
-		CKType:       "text",
 		TKNums:       intPtr(tokenizeStr(body)),
 		PDFPositions: json.RawMessage(`[[1,0,200,0,40]]`),
 	}
@@ -416,5 +421,206 @@ func TestSplitOversizedText_SlicesPositionsIgnoreTags(t *testing.T) {
 	}
 	if math.Abs(prevBottom-boxBottom) > 1e-9 {
 		t.Errorf("last piece bottom = %v, want %v (box fully covered)", prevBottom, boxBottom)
+	}
+}
+
+// TestMergeByTokenSizeFromJSON_ChainedOverlapNoHeadAccumulation is the TDD test
+// for the chained-overlap coordinate defect (CodeRabbit review #2 on PR #18227).
+// The single-overlap tests above lock one overlap boundary, but when EVERY unit
+// starts a fresh chunk (each unit over budget for the token cap with
+// overlapped_percent>0) the overlap prefix is prepended at EVERY boundary. The
+// buggy code stored each new chunk as ONE fused merged_item
+// ({Text: overlap+cur, PDFPositions: <all prev-tail boxes>+cur}), so on the NEXT
+// overlap the whole fused item was selected and the previous chunk's HEAD boxes
+// were carried forward again -- accumulating {unit0, unit1, ...} coordinates into
+// the final chunk while its text only contains the tail+cur.
+//
+// The fix keeps the tail items and cur as SEPARATE merged_items entries (with
+// the tail item texts truncated to the overlap portion), so the next overlap
+// selects only the true tail and the window converges to a sliding window
+// instead of the full accumulation. This test fails (RED) until merged_items
+// entries are stored separately.
+func TestMergeByTokenSizeFromJSON_ChainedOverlapNoHeadAccumulation(t *testing.T) {
+	pos := func(page int) json.RawMessage {
+		return json.RawMessage(fmt.Sprintf("[[%d,0,%d,0,%d]]", page, page*10, page*5))
+	}
+	// Many single-token units so they merge into several chunks, each joined to
+	// the previous one with a 20% overlap prefix. This exercises the CHAINED
+	// overlap path (every chunk boundary prepends the previous chunk's tail):
+	// the buggy fused single-item storage would carry the previous chunk's HEAD
+	// coordinates forward on every overlap, accumulating the earliest units'
+	// boxes into the final chunk. The fix stores tail items separately so the
+	// window converges to a sliding window.
+	const n = 24
+	var row []schema.ChunkDoc
+	for i := 0; i < n; i++ {
+		row = append(row, schema.ChunkDoc{
+			Text:         string(rune('a' + i)),
+			DocType:      "text",
+			TKNums:       intPtr(1),
+			PDFPositions: pos(i + 1),
+		})
+	}
+	items := [][]schema.ChunkDoc{row}
+	got := mergeByTokenSizeFromJSON(items, 9, 20)
+	merged := got[0]
+	if len(merged) < 3 {
+		t.Fatalf("want several chained chunks (>2), got %d", len(merged))
+	}
+	last := string(merged[len(merged)-1].PDFPositions)
+	// The final chunk must NOT still carry unit0's (page 1) coordinates: the
+	// overlap window converges to only the tail of the previous chunk + its own.
+	if strings.Contains(last, "1,0,10,0,5") {
+		t.Errorf("final chunk accumulated unit0 head coords (chained over-carry): pdf_positions=%s", last)
+	}
+	// Sanity: the final chunk must still carry the most recent unit's coords.
+	if !strings.Contains(last, fmt.Sprintf("%d,0,%d,0,%d", n, n*10, n*5)) {
+		t.Errorf("final chunk lost its own coordinates (unit%d): pdf_positions=%s", n, last)
+	}
+}
+
+// TestOverlapTailItemsTruncatesToOverlapPortion locks the new behavior of
+// overlapTailItems: each returned item's Text is truncated to exactly the span
+// that lies within the overlap tail, and only items intersecting the tail are
+// returned (the previous chunk's head items are excluded). This is what stops
+// the chained over-carry: storing the full fused item would drag head
+// coordinates into the next overlap.
+func TestOverlapTailItemsTruncatesToOverlapPortion(t *testing.T) {
+	prev := []mergeItem{
+		{Text: "aaaaa", PDFPositions: json.RawMessage("[[1,0,10,0,5]]"), Positions: json.RawMessage("[[1,0,10,0,5]]")},
+		{Text: "bbbbb", PDFPositions: json.RawMessage("[[2,0,20,0,8]]"), Positions: json.RawMessage("[[2,0,20,0,8]]")},
+	}
+	// total = 10 visible runes; overlap tail is [8,10).
+	tail := overlapTailItems(prev, 8, "")
+	if len(tail) != 1 {
+		t.Fatalf("want 1 tail item in overlap [8,10), got %d: %+v", len(tail), tail)
+	}
+	if tail[0].Text != "bb" {
+		t.Errorf("tail item Text not truncated to overlap portion: got %q, want %q", tail[0].Text, "bb")
+	}
+	if string(tail[0].PDFPositions) != "[[2,0,20,0,8]]" {
+		t.Errorf("tail item carried wrong PDF positions: %s", tail[0].PDFPositions)
+	}
+	// The head item (page 1) must not appear in the tail.
+	for _, it := range tail {
+		if string(it.PDFPositions) == "[[1,0,10,0,5]]" {
+			t.Errorf("head item (page1) leaked into overlap tail: %+v", it)
+		}
+	}
+}
+
+// TestOverlapTailItems_JoinSepNoSeparatorBeforeCur is the TDD (RED) test for the
+// joinSep offset-model defect (CodeRabbit review #1 on PR #19068). The overlap
+// path stores the previous chunk's merged_items as [tailItems..., cur] and builds
+// cp.Text = overlap + cp.Text -- there is NO separator between the final tail
+// item and cur. But overlapTailItems reconstructs the rune offsets by inserting
+// joinSep before EVERY item, including before cur. On the JSON path (joinSep="\n")
+// that phantom separator shifts the offsets by one rune, so the tail slice is
+// truncated one rune too long (and, in a chained overlap, the window does not
+// converge as tightly as the displayed text implies).
+//
+// This test feeds overlapTailItems the structure the overlap path actually
+// produces -- tail item "aaaaa" followed by cur "bbbbb" with NO separator in the
+// real text (10 visible runes), overlap tail [7,10) -- and expects the tail of
+// cur to be truncated to exactly "bbb" (the last 3 runes). The buggy code inserts
+// a "\n" between "aaaaa" and "bbbbb", inflating the model to 11 runes and
+// returning "bbbb" instead. It fails (RED) until the offset model drops the
+// separator before the final (cur) item.
+func TestOverlapTailItems_JoinSepNoSeparatorBeforeCur(t *testing.T) {
+	prev := []mergeItem{
+		{Text: "aaaaa", PDFPositions: json.RawMessage("[[1,0,10,0,5]]"), Positions: json.RawMessage("[[1,0,10,0,5]]")},
+		{Text: "bbbbb", PDFPositions: json.RawMessage("[[2,0,20,0,8]]"), Positions: json.RawMessage("[[2,0,20,0,8]]")},
+	}
+	// Real overlap-chunk text = "aaaaa" + "bbbbb" (10 visible runes, no sep).
+	// Overlap tail is the last 3 runes [7,10) of cur.
+	tail := overlapTailItems(prev, 7, "\n")
+	if len(tail) != 1 {
+		t.Fatalf("want 1 tail item in overlap [7,10), got %d: %+v", len(tail), tail)
+	}
+	if tail[0].Text != "bbb" {
+		t.Errorf("tail item Text not truncated to overlap portion under joinSep: got %q, want %q (phantom separator shifted the offset)", tail[0].Text, "bbb")
+	}
+	if string(tail[0].PDFPositions) != "[[2,0,20,0,8]]" {
+		t.Errorf("tail item carried wrong PDF positions: %s", tail[0].PDFPositions)
+	}
+	// The head item (page 1) must not appear in the tail.
+	for _, it := range tail {
+		if string(it.PDFPositions) == "[[1,0,10,0,5]]" {
+			t.Errorf("head item (page1) leaked into overlap tail: %+v", it)
+		}
+	}
+}
+
+// TestOverlapTailItems_TagBearingUsesVisibleRuneOffsets pins that overlapTailItems
+// measures and slices on the TAG-FREE visible text, so a coordinate tag in an
+// earlier item does not shift the boundaries of later items (which would pull
+// head coordinates into the overlap tail). This mirrors the contract already
+// locked for the previous fused-item storage but for the separate-item storage.
+func TestOverlapTailItems_TagBearingUsesVisibleRuneOffsets(t *testing.T) {
+	prev := []mergeItem{
+		// Visible text "hello world" (11 runes); the tag inflates the RAW length
+		// to 23 runes. If the code measured RAW length, item0 would span [0,23)
+		// and overlapStart=12 would fall inside it (leaking head coords). Using
+		// the tag-free visible length, item0 spans [0,11) and item1 owns [11,15).
+		{Text: "hello@@1\t2\t3\t4## world", PDFPositions: json.RawMessage(`[["p0"]]`), Positions: json.RawMessage(`[["q0"]]`)},
+		{Text: "tail", PDFPositions: json.RawMessage(`[["p1"]]`), Positions: json.RawMessage(`[["q1"]]`)},
+	}
+	// Visible layout (no separator before cur, matching the overlap path):
+	// item0 [0,11), item1 [11,15). overlapStart=12 lands inside item1 only, so
+	// item0's head coordinates must NOT be included and item1 is truncated to
+	// the overlap portion [12,15) == "ail" (the last 3 runes of "tail").
+	tail := overlapTailItems(prev, 12, "\n")
+	if len(tail) != 1 {
+		t.Fatalf("want 1 tail item in overlap [12,15), got %d: %+v", len(tail), tail)
+	}
+	if string(tail[0].PDFPositions) != `[["p1"]]` {
+		t.Errorf("pdf positions = %s, want only item1 [\"p1\"] (item0 head must be excluded)", tail[0].PDFPositions)
+	}
+	if tail[0].Text != "ail" {
+		t.Errorf("tail item Text = %q, want %q (visible rune offsets must ignore the tag and truncate to the overlap portion)", tail[0].Text, "ail")
+	}
+}
+
+// TestMergeByTokenSizeFromJSON_ChainedOverlapPerChunkConvergence strengthens the
+// chained-overlap regression: not only must the FINAL chunk avoid head
+// coordinates, EVERY chunk's carried PDF positions must contain only the true
+// tail of its predecessor plus its own unit -- never any earlier (head) unit.
+// This locks convergence at every boundary, not just at the end of the chain.
+func TestMergeByTokenSizeFromJSON_ChainedOverlapPerChunkConvergence(t *testing.T) {
+	pos := func(page int) json.RawMessage {
+		return json.RawMessage(fmt.Sprintf("[[%d,0,%d,0,%d]]", page, page*10, page*5))
+	}
+	const n = 24
+	var row []schema.ChunkDoc
+	for i := 0; i < n; i++ {
+		row = append(row, schema.ChunkDoc{
+			Text:         string(rune('a' + i)),
+			DocType:      "text",
+			TKNums:       intPtr(1),
+			PDFPositions: pos(i + 1),
+		})
+	}
+	items := [][]schema.ChunkDoc{row}
+	merged := mergeByTokenSizeFromJSON(items, 9, 20)[0]
+	if len(merged) < 3 {
+		t.Fatalf("want several chained chunks (>2), got %d", len(merged))
+	}
+	// The first chunk legitimately owns unit0 (page 1); every LATER chunk must
+	// NOT carry it. The overlap window converges to only the previous chunk's
+	// tail + the current unit, so the ultimate head (unit0) must never reappear
+	// after chunk 0. unit1 (page 2) must not reappear after chunk 1 either.
+	for k := 1; k < len(merged); k++ {
+		p := string(merged[k].PDFPositions)
+		if strings.Contains(p, "1,0,10,0,5") {
+			t.Errorf("chunk %d carries stale head coords (unit0/page1): pdf_positions=%s", k, p)
+		}
+		if k >= 2 && strings.Contains(p, "2,0,20,0,8") {
+			t.Errorf("chunk %d carries stale head coords (unit1/page2): pdf_positions=%s", k, p)
+		}
+	}
+	// Sanity: the final chunk must still carry its own most-recent unit's coords.
+	last := string(merged[len(merged)-1].PDFPositions)
+	if !strings.Contains(last, fmt.Sprintf("%d,0,%d,0,%d", n, n*10, n*5)) {
+		t.Errorf("final chunk lost its own coordinates (unit%d): pdf_positions=%s", n, last)
 	}
 }

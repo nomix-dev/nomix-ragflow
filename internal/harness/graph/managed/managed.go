@@ -4,6 +4,7 @@ package managed
 import (
 	"context"
 	"fmt"
+	"maps"
 	"reflect"
 	"regexp"
 	"strings"
@@ -652,31 +653,7 @@ func (r *Runtime) Override(overrides map[string]interface{}) *Runtime {
 }
 
 func cloneMap(src map[string]any) map[string]any {
-	if src == nil {
-		return nil
-	}
-	clone := make(map[string]any, len(src))
-	for key, val := range src {
-		clone[key] = val
-	}
-	return clone
-}
-
-// DEFAULT_RUNTIME is the default runtime instance with nil values.
-// Configurable is nil (not an empty map) so that direct mutation via Set
-// panics with nil pointer dereference rather than silently corrupting a
-// shared global. Callers must use Clone() to obtain a safe copy.
-// This corresponds to Python's DEFAULT_RUNTIME in runtime.py
-var DEFAULT_RUNTIME = &Runtime{
-	TaskID:       "",
-	NodeName:     "",
-	Step:         0,
-	Configurable: nil,
-	CheckpointNS: "",
-	Context:      nil,
-	Store:        nil,
-	StreamWriter: nil,
-	Previous:     nil,
+	return maps.Clone(src)
 }
 
 // GetTaskID returns the task ID from config.
@@ -771,13 +748,9 @@ func PatchConfig(base map[string]interface{}, updates map[string]interface{}) ma
 		return base
 	}
 
-	result := make(map[string]interface{}, len(base))
-	for k, v := range base {
-		result[k] = v
-	}
-	for k, v := range updates {
-		result[k] = v
-	}
+	result := make(map[string]interface{}, len(base)+len(updates))
+	maps.Copy(result, base)
+	maps.Copy(result, updates)
 	return result
 }
 
@@ -865,7 +838,7 @@ func RecastCheckpointNS(ns string) string {
 	// Remove task ID if present (usually the last part)
 	lastPart := parts[len(parts)-1]
 	if isTaskID(lastPart) {
-		return joinCheckpointNS(parts[:len(parts)-1])
+		return strings.Join(parts[:len(parts)-1], "|")
 	}
 
 	return ns
@@ -873,19 +846,6 @@ func RecastCheckpointNS(ns string) string {
 
 func splitCheckpointNS(ns string) []string {
 	return strings.Split(ns, "|")
-}
-
-func joinCheckpointNS(parts []string) string {
-	// Simple implementation - join with separator
-	// In a full implementation, this would use proper namespace separator
-	if len(parts) == 0 {
-		return ""
-	}
-	result := parts[0]
-	for i := 1; i < len(parts); i++ {
-		result += "|" + parts[i]
-	}
-	return result
 }
 
 var uuidRE = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)

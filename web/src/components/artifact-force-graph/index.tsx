@@ -16,12 +16,16 @@
 
 import { type IArtifactGraphEntity } from '@/interfaces/database/dataset';
 import { cn } from '@/lib/utils';
+import escape from 'lodash/escape';
 import { memo, useCallback, useEffect, useMemo, useRef } from 'react';
 import ForceGraph2D, { type ForceGraphMethods } from 'react-force-graph-2d';
+import { GraphEntityCount } from './graph-entity-count';
+import { ArtifactGraphLegend } from './graph-legend';
 import {
   getNodeColor as defaultGetNodeColor,
   getNodeRadius as defaultGetNodeRadius,
   MinNodeRadius,
+  NodeRelSize,
 } from './node-style';
 import {
   type ArtifactForceGraphProps,
@@ -35,9 +39,17 @@ import { useGraphHighlight } from './use-graph-highlight';
 import { defaultMapNodeToValue } from './utils';
 
 const defaultGetNodeId = (node: IArtifactGraphEntity) => node.slug;
+/** Returns the entity description as the default plain-text tooltip. */
+const defaultGetNodeLabel = (node: IArtifactGraphEntity) =>
+  node.description ?? '';
 
 const nodeCanvasObjectMode = () => 'after' as const;
 
+/**
+ * Renders an interactive force graph with configurable node styles and labels.
+ * Escapes tooltip text and coordinates zoom-to-fit, hover and pinned-node
+ * highlighting, and mapped node-click callbacks.
+ */
 function ArtifactForceGraph<TNodeValue = IArtifactGraphEntity>({
   data,
   show = true,
@@ -47,8 +59,11 @@ function ArtifactForceGraph<TNodeValue = IArtifactGraphEntity>({
   ) => TNodeValue,
   getNodeId = defaultGetNodeId,
   getNodeColor = defaultGetNodeColor,
+  getNodeLabel = defaultGetNodeLabel,
   getNodeRadius = defaultGetNodeRadius,
   highlightNodeId,
+  totalEntities,
+  returnedEntities,
 }: ArtifactForceGraphProps<TNodeValue>) {
   const containerRef = useRef<HTMLDivElement>(null);
   const fgRef = useRef<ForceGraphMethods<ArtifactGraphNode> | undefined>(
@@ -108,10 +123,10 @@ function ArtifactForceGraph<TNodeValue = IArtifactGraphEntity>({
     [],
   );
 
-  // Hover tooltip shows the entity description; empty string hides it
-  const getNodeLabel = useCallback(
-    (node: ArtifactGraphNode) => node.description ?? '',
-    [],
+  /** Escapes plain-text node labels for ForceGraph's HTML tooltip renderer. */
+  const getEscapedNodeLabel = useCallback(
+    (node: ArtifactGraphNode) => escape(getNodeLabel(node)),
+    [getNodeLabel],
   );
 
   // Empty label hides the tooltip, so relations without a type show nothing
@@ -123,7 +138,7 @@ function ArtifactForceGraph<TNodeValue = IArtifactGraphEntity>({
   return (
     <div
       ref={containerRef}
-      className={cn('flex-1 min-h-0 h-full', !show && 'hidden')}
+      className={cn('relative flex-1 min-h-0 h-full', !show && 'hidden')}
     >
       {hasDimensions && (
         <ForceGraph2D
@@ -131,11 +146,11 @@ function ArtifactForceGraph<TNodeValue = IArtifactGraphEntity>({
           width={dimensions.width}
           height={dimensions.height}
           graphData={graphData}
-          nodeRelSize={1}
+          nodeRelSize={NodeRelSize}
           nodeColor={nodeColor}
           nodeVal={nodeVal}
           cooldownTicks={100}
-          nodeLabel={getNodeLabel}
+          nodeLabel={getEscapedNodeLabel}
           autoPauseRedraw={false}
           onEngineStop={handleEngineStop}
           onNodeClick={handleNodeClick}
@@ -145,6 +160,17 @@ function ArtifactForceGraph<TNodeValue = IArtifactGraphEntity>({
           linkColor={getLinkColor}
           linkWidth={getLinkWidth}
           linkLabel={getLinkLabel}
+        />
+      )}
+      <ArtifactGraphLegend
+        nodes={graphData.nodes}
+        linkCount={graphData.links.length}
+      />
+      {totalEntities !== undefined && returnedEntities !== undefined && (
+        <GraphEntityCount
+          totalEntities={totalEntities}
+          returnedEntities={returnedEntities}
+          className="absolute top-2 right-2 z-10"
         />
       )}
     </div>

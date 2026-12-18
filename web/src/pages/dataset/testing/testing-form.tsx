@@ -18,9 +18,9 @@ import { RerankFormFields } from '@/components/rerank';
 import {
   SimilaritySliderFormField,
   initialSimilarityThresholdValue,
-  initialVectorSimilarityWeightValue,
+  initialKeywordsSimilarityWeightValue,
   similarityThresholdSchema,
-  vectorSimilarityWeightSchema,
+  keywordsSimilarityWeightSchema,
 } from '@/components/similarity-slider';
 import { TopSelectFormItem } from '@/components/top-select';
 import { ButtonLoading } from '@/components/ui/button';
@@ -40,7 +40,7 @@ import { Send } from 'lucide-react';
 import { useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useParams } from 'react-router';
-import { useOwnerTenantId } from '../contexts/knowledge-base-context';
+import { useResourceTenantId } from '../contexts/knowledge-base-context';
 
 type TestingFormProps = Pick<
   ReturnType<typeof useTestRetrieval>,
@@ -54,7 +54,7 @@ export default function TestingForm({
 }: TestingFormProps) {
   const { t } = useTranslation();
   const { id } = useParams();
-  const ownerTenantId = useOwnerTenantId();
+  const resourceTenantId = useResourceTenantId();
   const knowledgeBaseId = id;
 
   const formSchema = z
@@ -63,13 +63,13 @@ export default function TestingForm({
         message: t('knowledgeDetails.testTextPlaceholder'),
       }),
       ...similarityThresholdSchema,
-      ...vectorSimilarityWeightSchema,
+      ...keywordsSimilarityWeightSchema,
       dataset_ids: z.array(z.string()).optional(),
       ...MetadataFilterSchema,
-      size: z.number().int().min(1).max(100),
+      page_size: z.number().int().min(1).max(100),
       ...rerankCandidatesCountSchema,
     })
-    .refine((values) => values.rerank_candidates_count >= values.size, {
+    .refine((values) => values.rerank_candidates_count >= values.page_size, {
       message: t('chat.rerankCandidatesCountValidation'),
       path: ['rerank_candidates_count'],
     });
@@ -78,9 +78,9 @@ export default function TestingForm({
     resolver: zodResolver(formSchema),
     defaultValues: {
       ...initialSimilarityThresholdValue,
-      ...initialVectorSimilarityWeightValue,
+      ...initialKeywordsSimilarityWeightValue,
       dataset_ids: [knowledgeBaseId],
-      size: 10,
+      page_size: 10,
       rerank_candidates_count: 64,
     },
   });
@@ -108,7 +108,9 @@ export default function TestingForm({
             <SimilaritySliderFormField
               isTooltipShown={true}
             ></SimilaritySliderFormField>
-            <RerankFormFields ownerTenantId={ownerTenantId}></RerankFormFields>
+            <RerankFormFields
+              resourceTenantId={resourceTenantId}
+            ></RerankFormFields>
             <CrossLanguageFormField
               name={'cross_languages'}
             ></CrossLanguageFormField>

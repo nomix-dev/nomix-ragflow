@@ -1,6 +1,10 @@
+import { CompilationTemplateKind as PrivateCompilationTemplateKind } from '@/ee/constants/compilation';
 import { CompilationTemplateKind } from '@/constants/compilation';
 
-export type StructureTemplateKind = CompilationTemplateKind | 'raptor';
+export type StructureTemplateKind =
+  | CompilationTemplateKind
+  | (typeof PrivateCompilationTemplateKind)[keyof typeof PrivateCompilationTemplateKind]
+  | 'raptor';
 
 export interface IStructureGraphEntity {
   id?: string;
@@ -11,6 +15,39 @@ export interface IStructureGraphEntity {
   mention_count?: number;
   source_chunk_ids?: string[];
   type?: string;
+  /** Leaf clusters only: claims sourced to this cluster's chunks. */
+  claim_count?: number;
+  /** page_index fact/conclusion only: gate-verified verbatim quotes. */
+  evidence?: IClaimEvidence[];
+  /**
+   * Set by the structure graph's keyword mode on the entities the keywords
+   * actually matched. The response also carries the neighbours/ancestors that
+   * make the subgraph readable, and only this flag separates a hit from that
+   * context.
+   */
+  matched?: boolean;
+}
+
+export interface IClaimEvidence {
+  quote: string;
+  chunk_id: string;
+  start?: number;
+  end?: number;
+}
+
+export interface IClaimItem {
+  name: string;
+  description?: string;
+  source_chunk_ids?: string[];
+  type?: string;
+  evidence?: IClaimEvidence[];
+}
+
+export interface IClaimsResponse {
+  claims: IClaimItem[];
+  total: number;
+  offset: number;
+  limit: number;
 }
 
 export interface IStructureGraphRelation {
@@ -29,4 +66,6 @@ export interface IStructureGraphTemplate {
 
 export interface IStructureGraphResponse {
   templates: IStructureGraphTemplate[];
+  total_entities?: number;
+  returned_entities?: number;
 }

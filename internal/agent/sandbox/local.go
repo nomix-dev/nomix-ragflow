@@ -14,7 +14,7 @@
 //  limitations under the License.
 //
 
-// local.go is the Go port of `agent/sandbox/providers/local.py`.
+// Local execution runs trusted code on the RAGFlow host.
 //
 // LocalProvider runs the user's code on the Go host itself via
 // os/exec. There is no sandboxing — the code runs with the Go
@@ -35,8 +35,6 @@
 // provider is accepted by the other — the model sees the same
 // shape across the two).
 
-//go:build !windows
-
 package sandbox
 
 import (
@@ -52,15 +50,16 @@ import (
 	"ragflow/internal/common"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/google/uuid"
 )
 
 // localDefaultWorkDir is the default work directory for local
-// code execution. Matches the Python side's default.
-const localDefaultWorkDir = "/tmp/ragflow-codeexec"
+// code execution. Matches the Python side's default on POSIX;
+// the temp dir is the platform's writable default, which is also
+// what Windows has instead of /tmp.
+var localDefaultWorkDir = filepath.Join(os.TempDir(), "ragflow-codeexec")
 
 // localDefaultTimeout is the per-execution timeout in seconds.
 const localDefaultTimeout = 30
@@ -89,8 +88,25 @@ const localDefaultNoFile = 64
 const localDefaultPythonBin = "python3"
 const localDefaultNodeBin = "node"
 
-// LocalProvider is the Go port of
-// `agent/sandbox/providers/local.py::LocalProvider`.
+// localOutputCapture keeps the bytes needed for a valid result while
+// accepting all writes so a noisy child can finish rather than block.
+type localOutputCapture struct {
+	buffer bytes.Buffer
+	limit  int
+	total  int
+}
+
+func (c *localOutputCapture) Write(p []byte) (int, error) {
+	n := len(p)
+	c.total += n
+	if c.limit > 0 {
+		p = p[:min(len(p), max(0, c.limit-c.buffer.Len()))]
+	}
+	_, err := c.buffer.Write(p)
+	return n, err
+}
+
+// LocalProvider executes code on the current host.
 type LocalProvider struct {
 	pythonBin        string
 	nodeBin          string
@@ -117,30 +133,29 @@ func newLocalProviderFromEnv() *LocalProvider {
 // vars, mirroring the admin-panel settings JSON shape.
 func localConfigFromEnv() map[string]any {
 	return map[string]any{
-		"PYTHON_BIN":         common.GetEnv(common.EnvLocalPythonBin),
-		"NODE_BIN":           common.GetEnv(common.EnvLocalNodeBin),
-		"WORK_DIR":           common.GetEnv(common.EnvLocalWorkDir),
-		"TIMEOUT":            common.GetEnv(common.EnvLocalTimeout),
-		"MAX_MEMORY_MB":      common.GetEnv(common.EnvLocalMaxMemoryMB),
-		"MAX_OUTPUT_BYTES":   common.GetEnv(common.EnvLocalMaxOutputBytes),
-		"MAX_ARTIFACTS":      common.GetEnv(common.EnvLocalMaxArtifacts),
-		"MAX_ARTIFACT_BYTES": common.GetEnv(common.EnvLocalMaxArtifactBytes),
+		"python_bin":         common.GetEnv(common.EnvLocalPythonBin),
+		"node_bin":           common.GetEnv(common.EnvLocalNodeBin),
+		"work_dir":           common.GetEnv(common.EnvLocalWorkDir),
+		"timeout":            common.GetEnv(common.EnvLocalTimeout),
+		"max_memory_mb":      common.GetEnv(common.EnvLocalMaxMemoryMB),
+		"max_output_bytes":   common.GetEnv(common.EnvLocalMaxOutputBytes),
+		"max_artifacts":      common.GetEnv(common.EnvLocalMaxArtifacts),
+		"max_artifact_bytes": common.GetEnv(common.EnvLocalMaxArtifactBytes),
 	}
 }
 
 // newLocalProviderFromConfig builds the provider from a JSON
-// config map. Config keys mirror the env-var names without the
-// LOCAL_ prefix.
+// config map. Config keys use the lowercase Python schema names.
 func newLocalProviderFromConfig(cfg map[string]any) *LocalProvider {
 	p := &LocalProvider{
-		pythonBin:        configString(cfg, "PYTHON_BIN"),
-		nodeBin:          configString(cfg, "NODE_BIN"),
-		workDir:          configString(cfg, "WORK_DIR"),
-		timeout:          configInt(cfg, "TIMEOUT", localDefaultTimeout),
-		maxMemoryMB:      configInt(cfg, "MAX_MEMORY_MB", localDefaultMaxMemoryMB),
-		maxOutputBytes:   configInt(cfg, "MAX_OUTPUT_BYTES", localDefaultMaxOutputBytes),
-		maxArtifacts:     configInt(cfg, "MAX_ARTIFACTS", localDefaultMaxArtifacts),
-		maxArtifactBytes: configInt(cfg, "MAX_ARTIFACT_BYTES", localDefaultMaxArtifactBytes),
+		pythonBin:        configString(cfg, "python_bin"),
+		nodeBin:          configString(cfg, "node_bin"),
+		workDir:          configString(cfg, "work_dir"),
+		timeout:          configInt(cfg, "timeout", localDefaultTimeout),
+		maxMemoryMB:      configInt(cfg, "max_memory_mb", localDefaultMaxMemoryMB),
+		maxOutputBytes:   configInt(cfg, "max_output_bytes", localDefaultMaxOutputBytes),
+		maxArtifacts:     configInt(cfg, "max_artifacts", localDefaultMaxArtifacts),
+		maxArtifactBytes: configInt(cfg, "max_artifact_bytes", localDefaultMaxArtifactBytes),
 		instances:        map[string]string{},
 	}
 	if p.pythonBin == "" {
@@ -163,6 +178,9 @@ func (p *LocalProvider) ProviderType() ProviderType { return ProviderLocal }
 // version, we do not set rlimits here — the limits are applied
 // to the child per-execution via Cmd.SysProcAttr.
 func (p *LocalProvider) Initialize(ctx context.Context) error {
+	if p.maxOutputBytes <= 0 {
+		return fmt.Errorf("local: max_output_bytes must be greater than 0")
+	}
 	if err := os.MkdirAll(p.workDir, 0o700); err != nil {
 		return fmt.Errorf("local: create work_dir %q: %w", p.workDir, err)
 	}
@@ -298,14 +316,12 @@ func (p *LocalProvider) ExecuteCode(
 	cmd := exec.CommandContext(ctx, cmdName, cmdArgs...)
 	cmd.Dir = instanceDir
 	cmd.Env = childEnv
-	// pdeath_signal + process group so the subprocess dies
-	// with the parent. On Linux this is SysProcAttr.Pdeathsig;
 	// Setpgid puts the child in its own process group, which
-	// lets us kill the whole group on timeout.
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Setpgid:   true,
-		Pdeathsig: syscall.SIGTERM,
-	}
+	// lets us kill the whole group on timeout. On Linux and
+	// FreeBSD the child also gets SIGTERM if the parent dies
+	// (Pdeathsig); other platforms have no equivalent, so there
+	// a child can outlive an unexpected parent exit.
+	cmd.SysProcAttr = localSysProcAttr()
 	// Apply rlimits via pre-start. Go's os/exec does not expose
 	// rlimit directly, so we do it after fork via the parent's
 	// process-group kill. We do NOT replicate the Python
@@ -321,12 +337,9 @@ func (p *LocalProvider) ExecuteCode(
 		// side-channel — out of scope for a "local" provider.
 	}
 
-	var stdout, stderr bytes.Buffer
 	maxOut := p.maxOutputBytes
-	if maxOut > 0 {
-		stdout = bytes.Buffer{}
-		stderr = bytes.Buffer{}
-	}
+	stdout := localOutputCapture{limit: maxOut}
+	stderr := localOutputCapture{limit: maxOut}
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
@@ -351,13 +364,13 @@ func (p *LocalProvider) ExecuteCode(
 		}
 	case <-ctx.Done():
 		// Caller cancelled.
-		_ = killProcessGroup(cmd.Process.Pid, syscall.SIGKILL)
+		_ = killProcessTree(cmd.Process.Pid)
 		<-waitDone
 		return nil, fmt.Errorf("local: execution cancelled: %w", ctx.Err())
 	case <-time.After(time.Duration(timeout) * time.Second):
 		// Per-execution timeout. Hard-kill the process group so
 		// the subprocess can't outlive the timer.
-		_ = killProcessGroup(cmd.Process.Pid, syscall.SIGKILL)
+		_ = killProcessTree(cmd.Process.Pid)
 		<-waitDone
 		return nil, fmt.Errorf("local: execution timed out after %d seconds", timeout)
 	}
@@ -365,14 +378,14 @@ func (p *LocalProvider) ExecuteCode(
 	// Validate output size: if stdout+stderr exceed the cap,
 	// surface as a runtime error (matches the Python provider).
 	if maxOut > 0 {
-		combined := stdout.Len() + stderr.Len()
+		combined := stdout.total + stderr.total
 		if combined > maxOut {
 			return nil, fmt.Errorf("local: output exceeds %d bytes (got %d)", maxOut, combined)
 		}
 	}
 
 	// Extract the structured result from stdout.
-	cleanedStdout, structured := ExtractStructuredResult(stdout.String())
+	cleanedStdout, structured := ExtractStructuredResult(stdout.buffer.String())
 
 	// Collect artifacts under <instance_dir>/artifacts/. Matches
 	// the Python provider's _collect_artifacts behavior
@@ -396,7 +409,7 @@ func (p *LocalProvider) ExecuteCode(
 	}
 	return &ExecutionResult{
 		Stdout:        cleanedStdout,
-		Stderr:        stderr.String(),
+		Stderr:        stderr.buffer.String(),
 		ExitCode:      exitCode,
 		ExecutionTime: time.Since(start).Seconds(),
 		Metadata:      metadata,
@@ -458,6 +471,12 @@ func buildLocalChildEnv(instanceDir string) []string {
 	env := []string{
 		"HOME=" + instanceDir,
 		"TMPDIR=" + instanceDir,
+		// Windows children look up the user profile and the temp
+		// dir under their own names; setting them unconditionally
+		// is harmless for the POSIX runtimes, which never read them.
+		"USERPROFILE=" + instanceDir,
+		"TEMP=" + instanceDir,
+		"TMP=" + instanceDir,
 		"MPLBACKEND=Agg",
 		"PYTHONUNBUFFERED=1",
 	}
@@ -557,17 +576,11 @@ func (p *LocalProvider) collectArtifacts(instanceDir string) ([]map[string]any, 
 	return out, err
 }
 
-// killProcessGroup sends signal to the process group of pid.
-// Used by the timeout / cancellation paths in ExecuteCode to
-// hard-kill the child + any descendants. POSIX only.
-func killProcessGroup(pid int, sig syscall.Signal) error {
-	if pid <= 0 {
-		return errors.New("invalid pid")
-	}
-	// Kill the whole group; the negative pid is "send to
-	// process group with id = |pid|" on POSIX.
-	return syscall.Kill(-pid, sig)
-}
+// killProcessTree hard-kills pid and every descendant. It is the
+// escalation path used by the timeout / cancellation branches of
+// ExecuteCode; the platform split lives in local_kill_*.go because
+// POSIX signals the process group while Windows terminates the
+// process tree through taskkill.
 
 // statusFromExitCode matches the Python side's metadata.status
 // string ("ok" or "error").

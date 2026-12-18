@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
-	"strings"
 )
 
 // StableRowID returns a deterministic, collision-resistant hex id from the
@@ -24,6 +23,16 @@ import (
 // re-runs regenerate them deterministically; if the encoding or hash ever
 // changes after GA, a backfill/migration of existing compiled rows is
 // required before rollout.
+//
+// ID FORMAT: the digest is a 256-bit SHA-256 over the length-prefixed parts
+// above, so every id is exactly 64 hex characters. A 64-bit hash of ":"-joined
+// parts would be cheaper, but a part containing ":" could forge another row's
+// id; the length-prefixed encoding above is what closes that forgery gap (M10),
+// and the 256-bit digest keeps distinct products from colliding.
+//
+// Ids are only ever compared within a runtime — cleanup is scoped by
+// doc/template columns, never by id — so a document recompiled under a
+// different row-id scheme has its rows rewritten instead of duplicated.
 func StableRowID(parts ...string) string {
 	h := sha256.New()
 	var lenBuf [4]byte
@@ -32,14 +41,5 @@ func StableRowID(parts ...string) string {
 		h.Write(lenBuf[:])
 		h.Write([]byte(p))
 	}
-	return hex.EncodeToString(h.Sum(nil))
-}
-
-// ContentHash returns a stable hash of arbitrary text, used as a dedup key
-// component for row ids and for in-run equality checks. SHA-256 for the same
-// collision-resistance reason as StableRowID (M10).
-func ContentHash(text string) string {
-	h := sha256.New()
-	_, _ = h.Write([]byte(strings.TrimSpace(text)))
 	return hex.EncodeToString(h.Sum(nil))
 }

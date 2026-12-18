@@ -1,3 +1,4 @@
+import { RetrievalFrom } from '@/constants/agent';
 import { Collapse } from '@/components/collapse';
 import { CrossLanguageFormField } from '@/components/cross-language-form-field';
 import { KnowledgeBaseFormField } from '@/components/knowledge-base-item';
@@ -14,23 +15,17 @@ import {
   rerankCandidatesCountSchema,
 } from '@/components/rerank-candidates-count-item';
 
+import { SwitchFormField } from '@/components/switch-form-field';
 import { TopNFormField } from '@/components/top-n-item';
-import {
-  Form,
-  FormControl,
-  FormField,
-  FormItem,
-  FormLabel,
-  FormMessage,
-} from '@/components/ui/form';
+import { Form } from '@/components/ui/form';
 import { Radio } from '@/components/ui/radio';
-import { Textarea } from '@/components/ui/textarea';
 import {
   useRevalidateStaleDatasetIds,
   useStaleDatasetFormSchema,
 } from '@/hooks/use-stale-dataset-validation';
 
 import { zodResolver } from '@hookform/resolvers/zod';
+import { t } from 'i18next';
 import { memo, useMemo } from 'react';
 import {
   UseFormReturn,
@@ -40,8 +35,8 @@ import {
 } from 'react-hook-form';
 import { useTranslation } from 'react-i18next';
 import { z } from 'zod';
-import { RetrievalFrom, initialRetrievalValues } from '../../constant';
-import { useOwnerTenantId } from '../../context';
+import { initialRetrievalValues } from '../../constant';
+import { useResourceTenantId } from '../../context';
 import { useWatchFormChange } from '../../hooks/use-watch-form-change';
 import { INextOperatorForm } from '../../interface';
 import { FormWrapper } from '../components/form-wrapper';
@@ -55,20 +50,53 @@ export const RetrievalPartialSchema = {
   keywords_similarity_weight: z.coerce.number().min(0).max(1),
   top_n: z.coerce.number(),
   ...rerankCandidatesCountSchema,
-  dataset_ids: z.array(z.string()),
+  dataset_ids: z.array(z.string()).optional(),
   rerank_id: z.string(),
-  empty_response: z.string(),
   cross_languages: z.array(z.string()),
+  highlight: z.boolean().optional(),
   ...MetadataFilterSchema,
   memory_ids: z.array(z.string()).optional(),
   retrieval_from: z.string(),
   user_id: z.string().optional(),
 };
 
-export const FormSchema = z.object({
-  query: z.string().optional(),
-  ...RetrievalPartialSchema,
-});
+// A Retrieval node sourcing from datasets must name at least one dataset, and
+// one sourcing from memories must name at least one memory. The backend
+// otherwise rejects the run with a `dataset_ids`/`memory_ids is required`
+// error that only surfaces at runtime. Shared with the Agent-embedded
+// Retrieval tool form, which owns the same fields.
+export function refineRetrievalBindings(
+  data: Record<string, any>,
+  ctx: z.RefinementCtx,
+) {
+  if (
+    data.retrieval_from !== RetrievalFrom.Memory &&
+    (data.dataset_ids ?? []).length === 0
+  ) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['dataset_ids'],
+      message: t('flow.retrievalDatasetRequired'),
+    });
+  }
+  if (
+    data.retrieval_from === RetrievalFrom.Memory &&
+    (data.memory_ids ?? []).length === 0
+  ) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['memory_ids'],
+      message: t('flow.retrievalMemoryRequired'),
+    });
+  }
+}
+
+export const FormSchema = z
+  .object({
+    query: z.string().optional(),
+    ...RetrievalPartialSchema,
+  })
+  .superRefine(refineRetrievalBindings);
 
 export type RetrievalFormSchemaType = z.infer<typeof FormSchema>;
 
@@ -92,11 +120,14 @@ export function MemoryDatasetForm() {
       </RAGFlowFormItem>
       {retrievalFrom === RetrievalFrom.Memory ? (
         <>
-          <MemoriesFormField label={t('header.memories')}></MemoriesFormField>
+          <MemoriesFormField
+            label={t('header.memories')}
+            required
+          ></MemoriesFormField>
           <UserIdFormField></UserIdFormField>
         </>
       ) : (
-        <KnowledgeBaseFormField showVariable></KnowledgeBaseFormField>
+        <KnowledgeBaseFormField showVariable required></KnowledgeBaseFormField>
       )}
     </>
   );
@@ -111,37 +142,9 @@ export function useHideKnowledgeGraphField(form: UseFormReturn<any>) {
   return retrievalFrom === RetrievalFrom.Memory;
 }
 
-export function EmptyResponseField() {
-  const { t } = useTranslation();
-  const form = useFormContext();
-
-  return (
-    <FormField
-      control={form.control}
-      name="empty_response"
-      render={({ field }) => (
-        <FormItem>
-          <FormLabel tooltip={t('chat.emptyResponseTip')}>
-            {t('chat.emptyResponse')}
-          </FormLabel>
-          <FormControl>
-            <Textarea
-              placeholder={t('common.namePlaceholder')}
-              {...field}
-              autoComplete="off"
-              rows={4}
-            />
-          </FormControl>
-          <FormMessage />
-        </FormItem>
-      )}
-    />
-  );
-}
-
 function RetrievalForm({ node }: INextOperatorForm) {
   const { t } = useTranslation();
-  const ownerTenantId = useOwnerTenantId();
+  const resourceTenantId = useResourceTenantId();
 
   const outputList = useMemo(() => {
     return [
@@ -186,7 +189,6 @@ function RetrievalForm({ node }: INextOperatorForm) {
           <section className="space-y-5">
             <SimilaritySliderFormField
               similarityWeightName="keywords_similarity_weight"
-              similarityWeightType="keyword"
               isTooltipShown
             ></SimilaritySliderFormField>
             <RerankCandidatesCountFormField></RerankCandidatesCountFormField>
@@ -194,15 +196,19 @@ function RetrievalForm({ node }: INextOperatorForm) {
             {hideKnowledgeGraphField || (
               <>
                 <RerankFormFields
-                  ownerTenantId={ownerTenantId}
+                  resourceTenantId={resourceTenantId}
                 ></RerankFormFields>
                 <MetadataFilter canReference></MetadataFilter>
               </>
             )}
-            <EmptyResponseField></EmptyResponseField>
             {hideKnowledgeGraphField || (
               <>
                 <CrossLanguageFormField name="cross_languages"></CrossLanguageFormField>
+                <SwitchFormField
+                  name="highlight"
+                  label={t('flow.highlight')}
+                  tooltip={t('flow.highlightTip')}
+                ></SwitchFormField>
               </>
             )}
           </section>

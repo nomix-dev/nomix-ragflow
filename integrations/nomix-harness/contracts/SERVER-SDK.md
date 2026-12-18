@@ -14,9 +14,9 @@ SDK 是可复用的服务端调用库，不是 Harness 必须有的独立服务�
 
 ## Cross-project Docker access / 跨项目 Docker 接入
 
-The main Compose file connects `server` (CPU profile) or `ragflow-gpu` (GPU profile) to `nomix_ragflow_gateway`, with DNS alias `nomix-ragflow`. Enable only one application profile. Start RAGFlow first, then attach the trusted business Adapter on the same Docker host to this external network, retaining its existing networks:
+The main Compose file connects `server` (CPU profile) to `nomix_ragflow_gateway`, with DNS alias `nomix-ragflow`. Start RAGFlow first, then attach the trusted business Adapter on the same Docker host to this external network, retaining its existing networks:
 
-主 Compose 将 `server`（CPU profile）或 `ragflow-gpu`（GPU profile）接入 `nomix_ragflow_gateway`，DNS 别名为 `nomix-ragflow`；只启用一种应用 profile。先启动 RAGFlow 创建网络，再将同一 Docker 主机上的可信业务 Adapter 接入该外部网络，并保留调用方已有网络：
+主 Compose 将 `server`（CPU profile）接入 `nomix_ragflow_gateway`，DNS 别名为 `nomix-ragflow`。先启动 RAGFlow 创建网络，再将同一 Docker 主机上的可信业务 Adapter 接入该外部网络，并保留调用方已有网络：
 
 ```yaml
 services:

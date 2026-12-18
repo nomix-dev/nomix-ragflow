@@ -16,13 +16,13 @@
 
 import { useHandleFilterSubmit } from '@/components/list-filter-bar/use-handle-filter-submit';
 import message from '@/components/ui/message';
-import { useIsGoBackend } from '@/utils/backend-variant';
 import { isDatasetId } from '@/utils/dataset-util';
-import { GenerateType, ParseType } from '@/constants/knowledge';
+import { markListItemsDeleted } from '@/utils/list-deletion-util';
+import { ParseType } from '@/constants/knowledge';
+import { ListDeletionKey } from '@/constants/list-deletion';
 import { ResponsePostType, ResponseType } from '@/interfaces/database/base';
 import {
   IArtifact,
-  IArtifactAlteration,
   IArtifactGraph,
   IArtifactPage,
   IArtifactTopic,
@@ -33,9 +33,6 @@ import {
   INextTestingResult,
   IRenameTag,
   ITestingResult,
-  IWikiCommit,
-  IWikiCommitDetail,
-  IWikiCommitListResponse,
 } from '@/interfaces/database/dataset';
 import { type IStructureGraphResponse } from '@/interfaces/database/document-structure';
 import {
@@ -45,26 +42,22 @@ import {
 } from '@/interfaces/request/knowledge';
 import i18n from '@/locales/config';
 import kbService, {
+  checkEmbedding,
   clearWiki,
-  deleteArtifactsStructure,
   deleteKnowledgeGraph,
-  getArtifactsAlteration,
   getArtifactGraph,
   getArtifactPage,
   getArtifactsStructure,
   getKbDetail,
   getKnowledgeGraph,
-  getWikiCommit,
   listArtifactTopics,
   listArtifacts,
   datasetFilter,
   listDataset,
   listDatasetByIds,
   listTag,
-  listWikiCommits,
   removeTag,
   renameTag,
-  runIndex,
   updateArtifactPage,
   updateKb,
 } from '@/services/knowledge-service';
@@ -79,18 +72,18 @@ import {
 } from '@tanstack/react-query';
 import { useDebounce } from 'ahooks';
 import { omit } from 'lodash';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useContext, useMemo, useState } from 'react';
+import { ModelResourceAccessUserIdContext } from './use-llm-request';
 import { useParams, useSearchParams } from 'react-router';
 import {
   useGetPaginationWithRouter,
   useHandleSearchChange,
 } from './logic-hooks';
 import {
-  extractParserConfigExt,
   isPipelineParserConfig,
+  normalizeParserConfig,
 } from './parser-config-utils';
 import { useSetPaginationParams } from './route-hook';
-import { DatasetGenerateKeys } from './use-dataset-generate';
 
 export const enum KnowledgeApiAction {
   FetchKnowledgeListByPage = 'fetchKnowledgeListByPage',
@@ -106,10 +99,7 @@ export const enum KnowledgeApiAction {
   FetchArtifactPage = 'fetchArtifactPage',
   FetchArtifactGraph = 'fetchArtifactGraph',
   UpdateArtifactPage = 'updateArtifactPage',
-  FetchWikiCommits = 'fetchWikiCommits',
-  FetchWikiCommit = 'fetchWikiCommit',
   FetchMetadata = 'fetchMetadata',
-  FetchMetadataKeys = 'fetchMetadataKeys',
   FetchKnowledgeList = 'fetchKnowledgeList',
   RemoveKnowledgeGraph = 'removeKnowledgeGraph',
   ClearWiki = 'clearWiki',
@@ -117,12 +107,29 @@ export const enum KnowledgeApiAction {
   DeleteDatasetStructure = 'deleteDatasetStructure',
   FetchArtifactAlteration = 'fetchArtifactAlteration',
   RunArtifactIndex = 'runArtifactIndex',
+  CheckKbEmbedding = 'checkKbEmbedding',
 }
 
 export const useKnowledgeBaseId = (): string => {
   const { id } = useParams();
 
   return (id as string) || '';
+};
+
+export const useCheckKbEmbedding = () => {
+  const knowledgeBaseId = useKnowledgeBaseId();
+
+  const { mutateAsync, isPending } = useMutation({
+    mutationKey: [KnowledgeApiAction.CheckKbEmbedding],
+    mutationFn: async (embedId: string) => {
+      const { data } = await checkEmbedding(knowledgeBaseId || '', {
+        embd_id: embedId,
+      });
+      return data;
+    },
+  });
+
+  return { checkKbEmbedding: mutateAsync, checking: isPending };
 };
 
 export const useTestRetrieval = () => {
@@ -135,7 +142,7 @@ export const useTestRetrieval = () => {
       ...values,
       kb_id: values?.kb_id || knowledgeBaseId,
       page: 1,
-      doc_ids: filterValue.doc_ids,
+      document_ids: filterValue.doc_ids,
       highlight: true,
       include_knowledge_compilation: false,
     };
@@ -162,7 +169,7 @@ export const useTestRetrieval = () => {
       if (mutation.data && queryParams.question) {
         const newParams = {
           ...queryParams,
-          doc_ids: value.doc_ids ?? [],
+          document_ids: value.doc_ids ?? [],
           page: 1,
         };
         mutation.mutate(newParams);
@@ -193,10 +200,12 @@ export const useTestRetrieval = () => {
 };
 
 export const useFetchNextKnowledgeListByPage = () => {
-  const { searchString, handleInputChange } = useHandleSearchChange();
+  const { searchString, setSearchString, handleInputChange } =
+    useHandleSearchChange();
   const { pagination, setPagination } = useGetPaginationWithRouter();
   const debouncedSearchString = useDebounce(searchString, { wait: 500 });
-  const { filterValue, handleFilterSubmit } = useHandleFilterSubmit();
+  const { filterValue, setFilterValue, handleFilterSubmit } =
+    useHandleFilterSubmit();
 
   const { data, isFetching: loading } = useQuery<IDatasetListResult>({
     queryKey: [
@@ -207,20 +216,17 @@ export const useFetchNextKnowledgeListByPage = () => {
         filterValue,
       },
     ],
-    placeholderData: (previousData) =>
-      previousData ?? { kbs: [], total_datasets: 0 },
+    placeholderData: (previousData) => previousData ?? { kbs: [], total: 0 },
     gcTime: 0,
     queryFn: async () => {
       const { data } = await listDataset({
         page_size: pagination.pageSize,
         page: pagination.current,
-        ext: {
-          keywords: debouncedSearchString,
-          owner_ids: filterValue.owner as string[],
-        },
+        keywords: debouncedSearchString,
+        owner_ids: filterValue.owner as string[],
       });
 
-      return { kbs: data?.data, total_datasets: data?.total_datasets };
+      return { kbs: data?.data, total: data?.total };
     },
   });
 
@@ -235,11 +241,13 @@ export const useFetchNextKnowledgeListByPage = () => {
   return {
     ...data,
     searchString,
+    setSearchString,
     handleInputChange: onInputChange,
-    pagination: { ...pagination, total: data?.total_datasets },
+    pagination: { ...pagination, total: data?.total },
     setPagination,
     loading,
     filterValue,
+    setFilterValue,
     handleFilterSubmit,
   };
 };
@@ -275,12 +283,10 @@ export const useCreateKnowledge = () => {
       name: string;
       embedding_model?: string;
       chunk_method?: string;
-      parseType?: ParseType;
+      parse_type?: ParseType;
       pipeline_id?: string | null;
-      ext?: {
-        language?: string;
-        [key: string]: any;
-      };
+      language?: string;
+      [key: string]: any;
     }) => {
       const { data = {} } = await kbService.createKb(params);
       if (data.code === 0) {
@@ -316,12 +322,21 @@ export const useDeleteKnowledge = () => {
         queryClient.invalidateQueries({
           queryKey: [KnowledgeApiAction.FetchDatasetFilter],
         });
+        markListItemsDeleted(ListDeletionKey.KnowledgeList);
       }
       return data?.data ?? [];
     },
   });
 
   return { data, loading, deleteKnowledge: mutateAsync };
+};
+
+export const DatasetPipelineConfigurationKeys = {
+  detail: (knowledgeBaseId: string | null | undefined) =>
+    [
+      KnowledgeApiAction.FetchDatasetPipelineConfiguration,
+      knowledgeBaseId,
+    ] as const,
 };
 
 export const useUpdateKnowledge = (shouldFetchList = false) => {
@@ -357,7 +372,7 @@ export const useUpdateKnowledge = (shouldFetchList = false) => {
         permission,
         pagerank,
         parser_config,
-        ...ext
+        ...additionalFields
       } = params;
       const requestBody: Record<string, any> = {
         name,
@@ -370,13 +385,16 @@ export const useUpdateKnowledge = (shouldFetchList = false) => {
         pagerank,
         parser_config: isPipelineParserConfig(parser_config)
           ? parser_config
-          : extractParserConfigExt(parser_config),
-        ...omit(ext, ['kb_id']),
+          : normalizeParserConfig(parser_config),
+        ...omit(additionalFields, ['kb_id']),
       };
 
       const { data = {} } = await updateKb(kbId, requestBody);
       if (data.code === 0) {
         message.success(i18n.t(`message.updated`));
+        queryClient.invalidateQueries({
+          queryKey: DatasetPipelineConfigurationKeys.detail(kbId),
+        });
         if (shouldFetchList) {
           queryClient.invalidateQueries({
             queryKey: [KnowledgeApiAction.FetchKnowledgeListByPage],
@@ -412,14 +430,6 @@ export const useFetchKnowledgeBaseConfiguration = (props?: {
   });
 
   return { data, loading };
-};
-
-export const DatasetPipelineConfigurationKeys = {
-  detail: (knowledgeBaseId: string | null | undefined) =>
-    [
-      KnowledgeApiAction.FetchDatasetPipelineConfiguration,
-      knowledgeBaseId,
-    ] as const,
 };
 
 export const useFetchDatasetPipelineConfiguration = (props?: {
@@ -470,88 +480,6 @@ export const ArtifactTopicKeys = {
   listByDataset: (datasetId: string) =>
     [KnowledgeApiAction.FetchArtifactTopicList, datasetId] as const,
 };
-
-export const ArtifactAlterationKeys = {
-  detail: (datasetId: string, kind: string) =>
-    [KnowledgeApiAction.FetchArtifactAlteration, datasetId, kind] as const,
-};
-
-export function useFetchArtifactAlteration(kind: string) {
-  const knowledgeBaseId = useKnowledgeBaseId();
-
-  const { data, isFetching: loading } = useQuery<IArtifactAlteration | null>({
-    queryKey: ArtifactAlterationKeys.detail(knowledgeBaseId, kind),
-    initialData: null,
-    enabled: !!knowledgeBaseId && !!kind,
-    gcTime: 0,
-    queryFn: async () => {
-      const { data } = await getArtifactsAlteration(knowledgeBaseId, kind);
-      return data?.data ?? null;
-    },
-  });
-
-  return { data, loading };
-}
-
-const wikiCommitKeys = {
-  list: (datasetId: string, pageType: string, slug: string) =>
-    [KnowledgeApiAction.FetchWikiCommits, datasetId, pageType, slug] as const,
-  detail: (datasetId: string, commitId: string) =>
-    [KnowledgeApiAction.FetchWikiCommit, datasetId, commitId] as const,
-};
-
-export const useFetchWikiCommits = (
-  artifact: IArtifact | null,
-  enabled = true,
-) => {
-  const knowledgeBaseId = useKnowledgeBaseId();
-  const pageType = artifact?.page_type ?? '';
-  const slug = artifact?.slug ?? '';
-
-  const { data, isFetching: loading } =
-    useQuery<IWikiCommitListResponse | null>({
-      queryKey: wikiCommitKeys.list(knowledgeBaseId, pageType, slug),
-      enabled:
-        !!knowledgeBaseId && !!artifact && !!pageType && !!slug && enabled,
-      gcTime: 0,
-      queryFn: async () => {
-        const { data } = await listWikiCommits(knowledgeBaseId, pageType, slug);
-        // The merged file-commit endpoint returns {total, page, page_size, commits},
-        // while the existing components expect {total, items}. Normalize here.
-        const raw = (data?.data ?? {}) as {
-          total?: number;
-          items?: IWikiCommit[];
-          commits?: IWikiCommit[];
-        };
-        return {
-          total: raw.total ?? 0,
-          items: raw.items ?? raw.commits ?? [],
-        };
-      },
-    });
-
-  return {
-    commits: data?.items ?? [],
-    total: data?.total ?? 0,
-    loading,
-  };
-};
-
-export function useFetchWikiCommit(commitId: string | null) {
-  const knowledgeBaseId = useKnowledgeBaseId();
-
-  const { data, isFetching: loading } = useQuery<IWikiCommitDetail | null>({
-    queryKey: wikiCommitKeys.detail(knowledgeBaseId, commitId ?? ''),
-    enabled: !!knowledgeBaseId && !!commitId,
-    gcTime: 0,
-    queryFn: async () => {
-      const { data } = await getWikiCommit(knowledgeBaseId, commitId!);
-      return data?.data ?? null;
-    },
-  });
-
-  return { data, loading };
-}
 
 type UseFetchArtifactListOptions = {
   keywords?: string;
@@ -859,31 +787,6 @@ export function useFetchDatasetStructureGraph(kind: string, keywords?: string) {
   return { data, loading };
 }
 
-export const useDeleteDatasetStructure = () => {
-  const knowledgeBaseId = useKnowledgeBaseId();
-  const queryClient = useQueryClient();
-
-  const {
-    data,
-    isPending: loading,
-    mutateAsync,
-  } = useMutation({
-    mutationKey: [KnowledgeApiAction.DeleteDatasetStructure],
-    mutationFn: async (kind: string) => {
-      const { data } = await deleteArtifactsStructure(knowledgeBaseId, kind);
-      if (data?.code === 0) {
-        message.success(i18n.t('message.deleted'));
-        queryClient.invalidateQueries({
-          queryKey: DatasetStructureKeys.all(knowledgeBaseId),
-        });
-      }
-      return data?.code;
-    },
-  });
-
-  return { data, loading, deleteDatasetStructure: mutateAsync };
-};
-
 export function useFetchKnowledgeMetadata(kbIds: string[] = []) {
   const { data, isFetching: loading } = useQuery<
     Record<string, Record<string, string[]>>
@@ -905,18 +808,8 @@ export function useFetchKnowledgeMetadata(kbIds: string[] = []) {
 
 export function useFetchKnowledgeMetadataKeys(kbIds: string[] = []) {
   const sortedKbIds = useMemo(() => [...kbIds].sort(), [kbIds]);
-  const { data, isFetching: loading } = useQuery<string[]>({
-    queryKey: [KnowledgeApiAction.FetchMetadataKeys, sortedKbIds],
-    initialData: [],
-    enabled: sortedKbIds.length > 0,
-    gcTime: 0,
-    queryFn: async () => {
-      const { data } = await kbService.getMetaKeys({
-        kb_ids: sortedKbIds.join(','),
-      });
-      return data?.data ?? [];
-    },
-  });
+  const { data: metadata, loading } = useFetchKnowledgeMetadata(sortedKbIds);
+  const data = useMemo(() => Object.keys(metadata), [metadata]);
 
   return { data, loading };
 }
@@ -977,11 +870,7 @@ export const useClearWiki = () => {
   return { data, loading, clearWiki: mutateAsync };
 };
 
-export const useRunArtifactIndex = (kind: string) => {
-  const knowledgeBaseId = useKnowledgeBaseId();
-  const queryClient = useQueryClient();
-  const isGo = useIsGoBackend();
-
+export const useRunArtifactIndex = () => {
   const {
     data,
     isPending: loading,
@@ -989,33 +878,11 @@ export const useRunArtifactIndex = (kind: string) => {
   } = useMutation({
     mutationKey: [KnowledgeApiAction.RunArtifactIndex],
     mutationFn: async () => {
-      // Go: wiki compilation is auto-driven by the scheduler; there is no
-      // legacy RunIndex endpoint. Reject instead of reporting success so a wiki
-      // update can't be mistaken for a real re-merge (the UI hides/disables the
-      // update control — plan v4.1 §4.2).
-      if (isGo) {
-        throw new Error(i18n.t('message.compileNotSupported'));
-      }
-      const { data } = await runIndex(knowledgeBaseId, 'wiki');
-      if (data?.code === 0) {
-        message.success(i18n.t('message.operated'));
-        queryClient.invalidateQueries({
-          queryKey: ArtifactAlterationKeys.detail(knowledgeBaseId, kind),
-        });
-        queryClient.invalidateQueries({
-          queryKey: ArtifactKeys.listByDataset(knowledgeBaseId),
-        });
-        queryClient.invalidateQueries({
-          queryKey: ArtifactTopicKeys.listByDataset(knowledgeBaseId),
-        });
-        queryClient.invalidateQueries({
-          queryKey: DatasetGenerateKeys.traceById(
-            GenerateType.Artifact,
-            knowledgeBaseId,
-          ),
-        });
-      }
-      return data;
+      // Wiki compilation is auto-driven by the scheduler; there is no
+      // legacy RunIndex endpoint. Reject instead of reporting success so a
+      // wiki update can't be mistaken for a real re-merge (the UI hides/
+      // disables the update control).
+      throw new Error(i18n.t('message.compileNotSupported'));
     },
   });
 
@@ -1029,21 +896,32 @@ export const KnowledgeListKeys = {
     shouldFilterListWithoutDocument: boolean,
     keywords: string,
     pageSize: number,
+    ownerIDs?: string[],
+    accessUserID?: string,
   ) =>
     [
       KnowledgeApiAction.FetchKnowledgeList,
       shouldFilterListWithoutDocument,
       keywords,
       pageSize,
+      ownerIDs,
+      accessUserID,
     ] as const,
-  byIds: (ids: string[]) =>
-    [KnowledgeApiAction.FetchKnowledgeList, 'byIds', ids] as const,
+  byIds: (ids: string[], accessUserID?: string) =>
+    [
+      KnowledgeApiAction.FetchKnowledgeList,
+      'byIds',
+      ids,
+      accessUserID,
+    ] as const,
 };
 
 export const useFetchKnowledgeList = (
   shouldFilterListWithoutDocument: boolean = false,
   keywords = '',
   pageSize: number = KNOWLEDGE_LIST_PAGE_SIZE,
+  ownerIDs?: string[],
+  accessUserID?: string | null,
 ): {
   list: IDataset[];
   loading: boolean;
@@ -1052,13 +930,24 @@ export const useFetchKnowledgeList = (
   isFetchingNextPage: boolean;
   handleScroll: (e: React.UIEvent<HTMLDivElement>) => void;
 } => {
+  const contextAccessUserID = useContext(ModelResourceAccessUserIdContext);
+  const waitingForAccessUser =
+    accessUserID === null ||
+    (accessUserID === undefined && contextAccessUserID === null);
+  const resourceAccessUserID =
+    accessUserID === undefined
+      ? (contextAccessUserID ?? undefined)
+      : (accessUserID ?? undefined);
   const { data, fetchNextPage, hasNextPage, isFetching, isFetchingNextPage } =
     useInfiniteQuery<{ items: IDataset[]; total: number }>({
       queryKey: KnowledgeListKeys.list(
         shouldFilterListWithoutDocument,
         keywords,
         pageSize,
+        ownerIDs,
+        resourceAccessUserID,
       ),
+      enabled: !waitingForAccessUser,
       gcTime: 0,
       initialPageParam: 1,
       queryFn: async ({ pageParam }) => {
@@ -1066,11 +955,15 @@ export const useFetchKnowledgeList = (
         const { data } = await listDataset({
           page,
           page_size: pageSize,
-          ...(keywords ? { ext: { keywords } } : {}),
+          ...(keywords ? { keywords } : {}),
+          ...(ownerIDs?.length ? { owner_ids: ownerIDs } : {}),
+          ...(resourceAccessUserID
+            ? { access_user_id: resourceAccessUserID }
+            : {}),
         });
         return {
           items: (data?.data ?? []) as IDataset[],
-          total: data?.total_datasets ?? 0,
+          total: data?.total ?? 0,
         };
       },
       getNextPageParam: (lastPage, allPages) => {
@@ -1123,18 +1016,32 @@ export const useFetchKnowledgeList = (
  * users pick variables alongside datasets); those are not resolvable ids and
  * are dropped before the request is built.
  */
-export const useFetchDatasetsByIds = (ids: string[]) => {
-  const sortedIds = useMemo(() => ids.filter(isDatasetId).sort(), [ids]);
+export const useFetchDatasetsByIds = (
+  ids: string[],
+  accessUserID?: string | null,
+) => {
+  const contextAccessUserId = useContext(ModelResourceAccessUserIdContext);
+  const waitingForAccessUser =
+    accessUserID === null ||
+    (accessUserID === undefined && contextAccessUserId === null);
+  const resourceAccessUserID =
+    accessUserID === undefined
+      ? (contextAccessUserId ?? undefined)
+      : (accessUserID ?? undefined);
+  const sortedIds = useMemo(
+    () => Array.from(new Set(ids.filter(isDatasetId))).sort(),
+    [ids],
+  );
   const { data, isFetching: loading } = useQuery<IDataset[]>({
-    queryKey: KnowledgeListKeys.byIds(sortedIds),
-    enabled: sortedIds.length > 0,
+    queryKey: KnowledgeListKeys.byIds(sortedIds, resourceAccessUserID),
+    enabled: sortedIds.length > 0 && !waitingForAccessUser,
     gcTime: 0,
-    // Hold the previous result across id-list changes so consumers rendering
-    // from `data` don't flash an empty state while the next lookup is in
-    // flight.
-    placeholderData: keepPreviousData,
+    placeholderData: (previousData, previousQuery) =>
+      previousQuery?.queryKey[3] === resourceAccessUserID
+        ? previousData
+        : undefined,
     queryFn: async () => {
-      const { data } = await listDatasetByIds(sortedIds);
+      const { data } = await listDatasetByIds(sortedIds, resourceAccessUserID);
       return (data?.data ?? []) as IDataset[];
     },
   });
@@ -1148,7 +1055,10 @@ export const useFetchDatasetsByIds = (ids: string[]) => {
  * empty while the lookup is in flight so consumers can hold off validation
  * until it settles; `settled` flips true once the lookup has finished.
  */
-export const useStaleDatasetIds = (datasetIds?: string[]) => {
+export const useStaleDatasetIds = (
+  datasetIds?: string[],
+  accessUserID?: string | null,
+) => {
   // Variable references (e.g. `sys.query`) never resolve to datasets, so
   // exclude them up front instead of letting them fall out of the lookup
   // below and get misreported as stale.
@@ -1156,7 +1066,10 @@ export const useStaleDatasetIds = (datasetIds?: string[]) => {
     () => (datasetIds ?? []).filter(isDatasetId),
     [datasetIds],
   );
-  const { data: datasets, loading } = useFetchDatasetsByIds(persistedIds);
+  const { data: datasets, loading } = useFetchDatasetsByIds(
+    persistedIds,
+    accessUserID,
+  );
 
   const staleDatasetIds = useMemo(() => {
     if (loading) {
@@ -1292,7 +1205,7 @@ export const useTestChunkRetrieval = (): ResponsePostType<ITestingResult> & {
         ...values,
         kb_id: values.kb_id ?? knowledgeBaseId,
         page,
-        size: pageSize,
+        page_size: pageSize,
       });
       if (data.code === 0) {
         const res = data.data;
@@ -1335,9 +1248,9 @@ export const useTestChunkAllRetrieval = (): ResponsePostType<ITestingResult> & {
       const { data } = await kbService.retrievalTest({
         ...values,
         kb_id: values.kb_id ?? knowledgeBaseId,
-        doc_ids: [],
+        document_ids: [],
         page,
-        size: pageSize,
+        page_size: pageSize,
       });
       if (data.code === 0) {
         const res = data.data;

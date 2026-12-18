@@ -15,6 +15,7 @@
  */
 
 import { useGetPaginationWithRouter } from '@/hooks/logic-hooks';
+import { isEqual } from 'lodash';
 import { useCallback, useState } from 'react';
 import {
   FilterChange,
@@ -42,13 +43,25 @@ const mergeFilterValue = (
   filterValue: FilterValue,
   ids: string[],
 ): FilterValue => {
-  const value = {} as FilterValue;
+  // `ids` holds the valid ids of every filter field, so the same id can appear
+  // more than once (e.g. a metadata value "3" and a run-status "3"). Filter the
+  // selected values against a Set instead of iterating `ids`: iterating `ids`
+  // would keep a value once per field that happens to share its id, producing
+  // duplicates like ["3", "3"].
+  const validIds = new Set(ids);
+  const value: FilterValue = {};
   for (const key in filterValue) {
-    if (Array.isArray(filterValue[key])) {
-      const keyIds = filterValue[key] as string[];
-      value[key] = ids.filter((id) => keyIds.includes(id));
-    } else if (typeof filterValue[key] === 'object') {
-      value[key] = mergeFilterValue(filterValue[key], ids);
+    const fieldValue = filterValue[key];
+    if (Array.isArray(fieldValue)) {
+      value[key] = fieldValue.filter((id) => validIds.has(id));
+    } else {
+      const nestedValue: Record<string, string[]> = {};
+      for (const nestedKey in fieldValue) {
+        nestedValue[nestedKey] = (fieldValue[nestedKey] || []).filter((id) =>
+          validIds.has(id),
+        );
+      }
+      value[key] = nestedValue;
     }
   }
   return value;
@@ -81,7 +94,11 @@ export function useHandleFilterSubmit() {
       if (!preValue) return preValue;
 
       const newValue: FilterValue = mergeFilterValue(preValue, validFields);
-      return newValue;
+      // Keep the previous reference when nothing was actually pruned, so a
+      // catalog refresh (e.g. the document poll invalidating the filter
+      // counts every 5s) doesn't trigger a throwaway state update and the
+      // re-render churn that follows.
+      return isEqual(preValue, newValue) ? preValue : newValue;
     });
   }, []);
 

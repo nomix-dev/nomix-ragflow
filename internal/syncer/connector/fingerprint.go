@@ -65,10 +65,23 @@ func syncSourceDocumentFilenameFromDocument(doc SourceDocument) string {
 		return name
 	}
 
+	// Cut on a byte limit but drop a character split by the cut, since an
+	// invalid UTF-8 name is rejected by the database.
 	ext := filepath.Ext(name)
 	baseLimit := 255 - len(ext)
 	if baseLimit < 1 {
-		return name[:255]
+		return strings.ToValidUTF8(name[:255], "")
 	}
-	return name[:baseLimit] + ext
+	return strings.ToValidUTF8(name[:baseLimit], "") + ext
+}
+
+// fileExtensionFromConfig returns the configured document file extension,
+// defaulting to ".txt" when unset or blank. A missing leading dot is
+// normalized downstream by syncSourceDocumentFilenameFromDocument.
+func fileExtensionFromConfig(value any) string {
+	ext := strings.TrimSpace(stringConfig(value))
+	if ext == "" {
+		return ".txt"
+	}
+	return ext
 }

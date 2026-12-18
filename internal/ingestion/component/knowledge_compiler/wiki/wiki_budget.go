@@ -1,35 +1,150 @@
 package wiki
 
-import "sort"
+import (
+	"fmt"
+	"sort"
+	"strings"
 
-// This file implements the PLAN-stage page-budget controls that align the Go
-// wiki variant with Python's wiki.py:
+	"ragflow/internal/ingestion/component/knowledge_compiler/common"
+)
+
+// Leave room for chat framing in addition to the configured output allowance.
+const wikiRefineSafetyTokens = 64
+
+type wikiRefineTokenizer struct{ common.Tokenizer }
+
+func (t wikiRefineTokenizer) NumTokens(text string) int {
+	if t.Tokenizer != nil {
+		return t.Tokenizer.NumTokens(text)
+	}
+	// The production resolver may not supply a model tokenizer. A byte bound
+	// avoids the undercount of bytes/4 for numbers, code, and non-English text.
+	return len(text)
+}
+
+func (p *wikiPipeline) wikiRefineTokenCount(text string) int {
+	return (wikiRefineTokenizer{p.deps.Tokenizer}).NumTokens(text)
+}
+
+func (p *wikiPipeline) wikiRefineTokenBudget() (input, output int) {
+	output = p.deps.ModelMaxOutput
+	if p.param.ChatSettings.MaxTokens != nil {
+		output = *p.param.ChatSettings.MaxTokens
+	}
+	if output <= 0 {
+		output = wikiPlanDefaultOutputTokens
+	}
+	return p.deps.ModelContextLen - output - wikiRefineSafetyTokens, output
+}
+
+func (p *wikiPipeline) checkWikiRefineBudget(req common.ChatRequest) error {
+	budget, output := p.wikiRefineTokenBudget()
+	estimated := p.wikiRefineTokenCount(req.SystemPrompt + "\n" + req.UserPrompt)
+	if p.deps.ModelContextLen <= 0 || budget <= 0 || estimated > budget {
+		return fmt.Errorf("knowledge_compiler: wiki REFINE token budget exceeded or unavailable: estimated_tokens=%d input_budget=%d context_window=%d output_reserve=%d", estimated, budget, p.deps.ModelContextLen, output)
+	}
+	return nil
+}
+
+// Keep source blocks intact, including chunk markers and separators. Each
+// complete prompt is checked against the current draft before dispatch.
+func wikiRefineSourceBlocks(chunks []common.Chunk, ids []string) []common.Chunk {
+	var blocks []common.Chunk
+	if len(ids) == 0 {
+		for _, ch := range chunks {
+			if text := common.FirstNonEmpty(ch.Text, ch.Content); text != "" {
+				blocks = append(blocks, common.Chunk{Text: text + "\n\n"})
+			}
+		}
+	} else {
+		lookup := make(map[string]common.Chunk, len(chunks))
+		for i, ch := range chunks {
+			id := strings.TrimSpace(ch.ID)
+			if id == "" {
+				id = fmt.Sprintf("chunk-%d", i+1)
+			}
+			ch.ID = id
+			lookup[id] = ch
+		}
+		for _, id := range ids {
+			if ch, ok := lookup[id]; ok {
+				if text := buildSourceContext([]common.Chunk{ch}, []string{id}); text != "" {
+					blocks = append(blocks, common.Chunk{Text: text})
+				}
+			}
+		}
+	}
+	return blocks
+}
+
+// Select only the next greedy prefix, without tokenizing the remaining suffix.
+// Always keep the first block for the full-prompt check, even when the separate
+// source allowance is exhausted: tokenizer counts need not be additive.
+func wikiRefineSourcePrefix(pending []common.Chunk, budget int, tok common.Tokenizer) []common.Chunk {
+	if len(pending) == 0 || budget <= 0 {
+		return pending[:min(len(pending), 1)]
+	}
+	count := 1
+	remaining := budget
+	for i, block := range pending {
+		tokens := tok.NumTokens(block.Text)
+		if tokens > remaining {
+			break
+		}
+		remaining -= tokens
+		count = i + 1
+	}
+	return pending[:count]
+}
+
+func joinWikiRefineSources(batch []common.Chunk) string {
+	var source strings.Builder
+	for _, ch := range batch {
+		source.WriteString(ch.Text)
+	}
+	return source.String()
+}
+
+// Replace placeholders once so literal placeholders inside a draft or source
+// cannot become new substitutions in the rendered prompt.
+func renderWikiRefineTemplate(template string, fields map[string]string) string {
+	keys := make([]string, 0, len(fields))
+	for key := range fields {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	pairs := make([]string, 0, 2*len(keys))
+	for _, key := range keys {
+		pairs = append(pairs, "{"+key+"}", fields[key])
+	}
+	return strings.NewReplacer(pairs...).Replace(template)
+}
+
+// The PLAN-stage page-budget controls below implement:
 //
 //   - a global target_page_count derived from item count (clamp(8, total//3, 60));
-//   - a dynamic max_page_count derived from the model's context window that acts
+//   - a dynamic max_page_count derived from the model's configured output cap that acts
 //     as an unbreakable hard cap (output-token capacity vs page-token estimate);
 //   - per-batch page quotas distributed by largest-remainder so the quota sum
 //     equals the global target and no batch silently multiplies the page count;
 //   - a deterministic, mention-grounded truncation that selects the top pages
 //     under the global cap and reports how many were excluded.
 //
-// The provider receives an explicit output max_tokens on the wiki PLAN path
-// equal to outputTokens (below): without it, small-window models default to a
-// tiny completion cap and the large plan JSON gets truncated mid-stream,
-// producing "LLM response is not parseable JSON". The REFINE (page body)
-// step uses its own cap via wikiRefineMaxTokens. capacity (max page count) and
-// outputTokens (hard completion cap) both derive from the same model window.
+// The LLM request uses the selected model's max_output configuration. This
+// budget only uses that same value to keep the requested page count within the
+// configured output capacity.
 
-// Python alignment constants (wiki.py:1670-1674, 1783-1787).
+// Plan-stage page-budget constants: default output tokens, a safety reserve,
+// a per-page token estimate, and the min/max target page counts.
 const (
-	wikiPlanMaxOutputTokens    = 4096
-	wikiPlanOutputSafetyTokens = 256
-	wikiPlanPageTokenEstimate  = 48
-	wikiPlanTargetPageCountMin = 8
-	wikiPlanTargetPageCountMax = 60
+	wikiPlanDefaultOutputTokens = 4096
+	wikiPlanOutputSafetyTokens  = 256
+	wikiPlanPageTokenEstimate   = 48
+	wikiPlanTargetPageCountMin  = 8
+	wikiPlanTargetPageCountMax  = 60
 )
 
-// wikiTargetPageCount mirrors Python _wiki_target_page_count:
+// wikiTargetPageCount mirrors _wiki_target_page_count
 // clamp(8, total//3, 60).
 func wikiTargetPageCount(totalItems int) int {
 	if totalItems <= 0 {
@@ -57,11 +172,6 @@ type wikiPlanBudget struct {
 	// target; that is deliberate (never ask a small-window model for more pages
 	// than its output can hold).
 	Max int
-	// MaxTokens is the explicit completion cap sent to the provider for the
-	// PLAN step. It is the same outputTokens used to derive Max and prevents
-	// the large page JSON from being truncated mid-stream by a small default
-	// completion cap.
-	MaxTokens int
 }
 
 // Cap is the page budget the planner is actually allowed to emit. It is the
@@ -75,24 +185,15 @@ func (b wikiPlanBudget) Cap() int {
 	return b.Target
 }
 
-// deriveWikiPlanBudget computes the global page budget from the model's context
-// window and the reduced item count, mirroring Python's
-// output_tokens / output_page_capacity / max_page_count derivation
-// (wiki.py:2066-2078). modelContextLen is the chat model's context window in
-// tokens (0 means unknown).
-func deriveWikiPlanBudget(modelContextLen, totalItems int) wikiPlanBudget {
+// deriveWikiPlanBudget computes the global page budget from the model's
+// configured generation cap and the reduced item count. A missing generation
+// cap uses a conservative internal estimate without changing the LLM request.
+func deriveWikiPlanBudget(modelMaxOutput, totalItems int) wikiPlanBudget {
 	target := wikiTargetPageCount(totalItems)
 
-	if modelContextLen <= 0 {
-		modelContextLen = 8192
-	}
-	// output_tokens = min(4096, max(1024, int(model_context * 0.4))).
-	outputTokens := modelContextLen * 2 / 5 // 0.4
-	if outputTokens < 1024 {
-		outputTokens = 1024
-	}
-	if outputTokens > wikiPlanMaxOutputTokens {
-		outputTokens = wikiPlanMaxOutputTokens
+	outputTokens := modelMaxOutput
+	if outputTokens <= 0 {
+		outputTokens = wikiPlanDefaultOutputTokens
 	}
 
 	capacity := (outputTokens - wikiPlanOutputSafetyTokens) / wikiPlanPageTokenEstimate
@@ -111,7 +212,7 @@ func deriveWikiPlanBudget(modelContextLen, totalItems int) wikiPlanBudget {
 	// never be asked to emit more pages than its output capacity permits, or we
 	// reintroduce truncated-JSON risk. When capacity < Target, Max simply lands
 	// below Target and the achievable page count is capacity-bound.
-	return wikiPlanBudget{Target: target, Max: maxCount, MaxTokens: outputTokens}
+	return wikiPlanBudget{Target: target, Max: maxCount}
 }
 
 // wikiExtractItemCount counts the planning items in one reduced extract. It is

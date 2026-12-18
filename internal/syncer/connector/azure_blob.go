@@ -23,6 +23,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"ragflow/internal/common"
+	"ragflow/internal/utility"
 	"sort"
 	"strings"
 	"time"
@@ -30,8 +32,6 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
-
-	"ragflow/internal/utility"
 )
 
 const (
@@ -42,9 +42,9 @@ const (
 )
 
 // azureAssertURLSafe is the SSRF guard used for caller-supplied endpoint URLs.
-// It is an indirection over utility.AssertURLSafe so unit tests can substitute
+// It is an indirection over common.AssertURLSafe so unit tests can substitute
 // a stub without touching the shared global guard.
-var azureAssertURLSafe = utility.AssertURLSafe
+var azureAssertURLSafe = common.AssertURLSafe
 
 // azureBlobTextExtensions mirrors the extension set used by the OneDrive
 // family of file sources in the blob connector.
@@ -408,12 +408,12 @@ func (c *AzureBlobStorageConnector) sourceDocument(name string, object azureBlob
 		return SourceDocument{}, false
 	}
 	fetch := azureBlobFetchReference{Name: name}
-	fetchKey, _ := json.Marshal(fetch)
+	fetchKey := utility.MustJSON(fetch)
 	return SourceDocument{
 		SourceID:           name,
 		SemanticIdentifier: name,
 		Extension:          azureBlobExtension(name),
-		FetchRef:           &FetchReference{Key: string(fetchKey), SizeHint: object.Size},
+		FetchRef:           &FetchReference{Key: fetchKey, SizeHint: object.Size},
 		UpdatedAt:          object.LastModified,
 		SizeBytes:          object.Size,
 		Metadata: map[string]any{

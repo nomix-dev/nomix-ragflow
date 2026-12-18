@@ -84,6 +84,31 @@ export const transformBase64ToFile = (
   return new File([u8arr], filename, { type: mimeType });
 };
 
+// Decode a text file blob without assuming UTF-8. Detection order:
+// 1. Unicode BOM (UTF-8 / UTF-16LE / UTF-16BE) — authoritative when present.
+// 2. Strict UTF-8 decode (`fatal: true`) — throws on any byte sequence that
+//    is not valid UTF-8, which GB2312/GBK Chinese text almost always is.
+// 3. GBK fallback — covers GB2312/GBK/GB18030 single- and double-byte text.
+//    Browsers map the 'gb2312' label to the same decoder as 'gbk'.
+export const decodeBlobText = async (data: BlobPart): Promise<string> => {
+  const buffer = await new Blob([data]).arrayBuffer();
+  const bytes = new Uint8Array(buffer, 0, Math.min(3, buffer.byteLength));
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return new TextDecoder('utf-16le').decode(buffer);
+  }
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) {
+    return new TextDecoder('utf-16be').decode(buffer);
+  }
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    return new TextDecoder('utf-8').decode(buffer);
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+  } catch {
+    return new TextDecoder('gbk').decode(buffer);
+  }
+};
+
 export const normFile = (e: any) => {
   if (Array.isArray(e)) {
     return e;
@@ -117,32 +142,12 @@ export const getBase64FromUploadFileList = async (fileList?: UploadFile[]) => {
   return '';
 };
 
-async function fetchPreviewBlob(
-  id: string,
-  resource: 'document' | 'files',
-  mimeType?: FileMimeType,
-) {
+async function fetchPreviewBlob(id: string, resource: 'document' | 'files') {
   const response =
     resource === 'files'
       ? await fileManagerService.getFile({}, id)
       : await fileManagerService.getDocumentFile({}, id);
-  const blob = new Blob([response.data], {
-    type: mimeType || response.data.type,
-  });
-
-  return blob;
-}
-
-export async function previewHtmlFile(
-  id: string,
-  resource: 'document' | 'files' = 'document',
-) {
-  const blob = await fetchPreviewBlob(id, resource, FileMimeType.Html);
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.click();
-  URL.revokeObjectURL(url);
+  return new Blob([response.data], { type: response.data.type });
 }
 
 export const downloadFileFromBlob = (blob: Blob, name?: string) => {
@@ -185,28 +190,6 @@ export const formatBytes = (x: string | number) => {
   return n.toFixed(n < 10 && l > 0 ? 1 : 0) + ' ' + Units[l];
 };
 
-export const downloadJsonFile = async (
-  data: Record<string, any>,
-  fileName: string,
-) => {
-  // Pretty-print with 2-space indent + sort keys at every depth so
-  // the downloaded file is human-readable AND byte-stable across
-  // re-exports: a user exporting the same canvas twice gets the
-  // exact same bytes (modulo round-trip edits), which makes the
-  // file easy to diff in version control and easy to hand-edit.
-  // Mirrors the `sort_keys=True` we apply to the testdata fixtures
-  // fixtures, so an exported dsl imported in v2 mode and re-
-  // exported stays identical at the byte level.
-  //
-  // JSON.stringify already leaves non-ASCII (e.g. the Chinese
-  // prompts we store under `Browser.prompts`) un-escaped by
-  // default, so no `ensure_ascii` toggle is needed.
-  const blob = new Blob([JSON.stringify(sortKeysDeep(data), null, 2)], {
-    type: FileMimeType.Json,
-  });
-  downloadFileFromBlob(blob, fileName);
-};
-
 // sortKeysDeep returns a structural copy of `value` with every
 // plain-object key sorted alphabetically. Array element order is
 // preserved (semantic — nodes/edges are not interchangeable), but
@@ -233,6 +216,27 @@ const sortKeysDeep = (value: any): any => {
       }, {});
   }
   return value;
+};
+
+export const downloadJsonFile = async (
+  data: Record<string, any>,
+  fileName: string,
+) => {
+  // Pretty-print with 2-space indent + sort keys at every depth so
+  // the downloaded file is human-readable AND byte-stable across
+  // re-exports: a user exporting the same canvas twice gets the
+  // exact same bytes (modulo round-trip edits), which makes the
+  // file easy to diff in version control and easy to hand-edit.
+  // Mirrors the `sort_keys=True` we apply to the testdata fixtures
+  // fixtures, so an exported dsl imported in v2 mode and re-
+  // exported stays identical at the byte level.
+  //
+  // JSON.stringify already leaves non-ASCII un-escaped by default,
+  // so no `ensure_ascii` toggle is needed.
+  const blob = new Blob([JSON.stringify(sortKeysDeep(data), null, 2)], {
+    type: FileMimeType.Json,
+  });
+  downloadFileFromBlob(blob, fileName);
 };
 
 export function transformBase64ToFileWithPreview(

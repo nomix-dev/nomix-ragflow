@@ -15,6 +15,7 @@
  */
 
 import message from '@/components/ui/message';
+import { ListDeletionKey } from '@/constants/list-deletion';
 import { ResponseType } from '@/interfaces/database/base';
 import {
   IExportedMcpServers,
@@ -30,6 +31,7 @@ import i18n from '@/locales/config';
 import mcpServerService, {
   listMcpServers,
 } from '@/services/mcp-server-service';
+import { markListItemsDeleted } from '@/utils/list-deletion-util';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useDebounce } from 'ahooks';
 import {
@@ -50,26 +52,47 @@ export const enum McpApiAction {
   TestMcpServer = 'testMcpServer',
 }
 
-export const useListMcpServer = () => {
-  const { searchString, handleInputChange } = useHandleSearchChange();
+export const McpKeys = {
+  all: () => [McpApiAction.ListMcpServer] as const,
+  scoped: (
+    debouncedSearchString: string,
+    tenantId: string | undefined,
+    accessUserId: string | undefined,
+    pagination: { current: number; pageSize: number },
+  ) =>
+    [
+      ...McpKeys.all(),
+      { debouncedSearchString, tenantId, accessUserId, ...pagination },
+    ] as const,
+};
+
+export const useListMcpServer = (
+  tenantId?: string,
+  enabled = true,
+  accessUserId?: string,
+) => {
+  const { searchString, setSearchString, handleInputChange } =
+    useHandleSearchChange();
   const { pagination, setPagination } = useGetPaginationWithRouter();
   const debouncedSearchString = useDebounce(searchString, { wait: 500 });
 
   const { data, isFetching: loading } = useQuery<IMcpServerListResponse>({
-    queryKey: [
-      McpApiAction.ListMcpServer,
-      {
-        debouncedSearchString,
-        ...pagination,
-      },
-    ],
+    queryKey: McpKeys.scoped(
+      debouncedSearchString,
+      tenantId,
+      accessUserId,
+      pagination,
+    ),
     initialData: { total: 0, mcp_servers: [] },
     gcTime: 0,
+    enabled,
     queryFn: async () => {
       const { data } = await listMcpServers({
         keywords: debouncedSearchString,
         page_size: pagination.pageSize,
         page: pagination.current,
+        ...(tenantId ? { tenant_id: tenantId } : {}),
+        ...(accessUserId ? { access_user_id: accessUserId } : {}),
       });
       return data?.data;
     },
@@ -81,6 +104,7 @@ export const useListMcpServer = () => {
     handleInputChange,
     setPagination,
     searchString,
+    setSearchString,
     pagination: { ...pagination, total: data?.total },
   };
 };
@@ -114,7 +138,7 @@ export const useCreateMcpServer = () => {
         message.success(i18n.t(`message.created`));
 
         queryClient.invalidateQueries({
-          queryKey: [McpApiAction.ListMcpServer],
+          queryKey: McpKeys.all(),
         });
       }
       return data.code;
@@ -138,7 +162,7 @@ export const useUpdateMcpServer = () => {
         message.success(i18n.t(`message.updated`));
 
         queryClient.invalidateQueries({
-          queryKey: [McpApiAction.ListMcpServer],
+          queryKey: McpKeys.all(),
         });
       }
       return data.code;
@@ -161,13 +185,14 @@ export const useDeleteMcpServer = () => {
         ids.map((id) => mcpServerService.delete({ mcp_id: id })),
       );
       const failed = results.find(({ data = {} }) => data.code !== 0);
-      const data = failed?.data ?? { code: 0, data: true };
+      const data = failed?.data ?? { code: 0 };
       if (!failed) {
         message.success(i18n.t(`message.deleted`));
 
         queryClient.invalidateQueries({
-          queryKey: [McpApiAction.ListMcpServer],
+          queryKey: McpKeys.all(),
         });
+        markListItemsDeleted(ListDeletionKey.McpServerList);
       }
       return data;
     },
@@ -190,7 +215,7 @@ export const useImportMcpServer = () => {
         message.success(i18n.t(`message.operated`));
 
         queryClient.invalidateQueries({
-          queryKey: [McpApiAction.ListMcpServer],
+          queryKey: McpKeys.all(),
         });
       }
       return data;

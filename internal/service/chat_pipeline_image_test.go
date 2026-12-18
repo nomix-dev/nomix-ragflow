@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"ragflow/internal/common"
+	"ragflow/internal/permission"
 	"ragflow/internal/storage"
 )
 
@@ -55,7 +56,10 @@ func TestSplitChatAttachments_FileDictModeReturnsDataURIs(t *testing.T) {
 	seedChatImageStorage(t)
 
 	svc := NewChatPipelineService()
-	texts, images := svc.splitChatAttachments(t.Context(), "user-1", []interface{}{chatImageFileDict})
+	texts, images, err := svc.splitChatAttachments(permission.WithIdentity(t.Context(), "user-1", ""), []interface{}{chatImageFileDict})
+	if err != nil {
+		t.Fatalf("resolve attachments: %v", err)
+	}
 	if len(images) != 1 {
 		t.Fatalf("expected 1 image, got %v", images)
 	}
@@ -72,9 +76,12 @@ func TestSplitChatAttachments_FileDictModeReturnsDataURIs(t *testing.T) {
 // other non-empty entry stays in the text attachments.
 func TestSplitChatAttachments_StringModeKeepsDataURIsOnly(t *testing.T) {
 	svc := NewChatPipelineService()
-	texts, images := svc.splitChatAttachments(t.Context(), "user-1", []interface{}{
+	texts, images, err := svc.splitChatAttachments(permission.WithIdentity(t.Context(), "user-1", ""), []interface{}{
 		"data:image/png;base64,AAA", "https://example.com/a.png", "plain text", "  ",
 	})
+	if err != nil {
+		t.Fatalf("resolve attachments: %v", err)
+	}
 	if len(images) != 1 || images[0] != "data:image/png;base64,AAA" {
 		t.Fatalf("unexpected images: %v", images)
 	}
@@ -112,10 +119,13 @@ func TestSplitChatAttachments_FetchesStorageOnce(t *testing.T) {
 	t.Cleanup(func() { factory.SetStorage(original) })
 
 	svc := NewChatPipelineService()
-	texts, images := svc.splitChatAttachments(t.Context(), "user-1", []interface{}{
+	texts, images, err := svc.splitChatAttachments(permission.WithIdentity(t.Context(), "user-1", ""), []interface{}{
 		chatImageFileDict,
 		map[string]interface{}{"id": "img-2", "name": "photo2.jpeg", "mime_type": "image/jpeg", "created_by": "user-1"},
 	})
+	if err != nil {
+		t.Fatalf("resolve attachments: %v", err)
+	}
 	if len(images) != 2 {
 		t.Fatalf("expected 2 images, got %v", images)
 	}
@@ -134,7 +144,10 @@ func TestSplitChatAttachments_FetchesStorageOnce(t *testing.T) {
 func TestSplitFileAttachmentsRawImagesFeedMultimodalConversion(t *testing.T) {
 	seedChatImageStorage(t)
 
-	_, images := splitFileAttachments(t.Context(), "user-1", []interface{}{chatImageFileDict}, true)
+	_, images, err := splitFileAttachments(permission.WithIdentity(t.Context(), "user-1", ""), []interface{}{chatImageFileDict}, true)
+	if err != nil {
+		t.Fatalf("resolve attachments: %v", err)
+	}
 	if len(images) != 1 {
 		t.Fatalf("expected 1 image from splitFileAttachments, got %v", images)
 	}
@@ -166,5 +179,80 @@ func TestSplitFileAttachmentsRawImagesFeedMultimodalConversion(t *testing.T) {
 	}
 	if !hasImage {
 		t.Fatalf("no image part in converted content: %v", rendered)
+	}
+}
+
+// Regression (KB chat path, "chat"-typed model config): a text-only chat
+// model must not receive image content parts — providers reject them (e.g.
+// Zhipu GLM error 1210: messages.content.type only allows 'text'). The
+// vision gate drops the images after the split, so the multimodal
+// conversion never runs and the user gets a graceful text-only answer
+// instead of a provider-side rejection.
+func TestGateImageAttachmentsDropsImagesForTextOnlyChatModel(t *testing.T) {
+	seedChatImageStorage(t)
+
+	texts, images, err := splitFileAttachments(permission.WithIdentity(t.Context(), "user-1", ""), []interface{}{chatImageFileDict}, false)
+	if err != nil {
+		t.Fatalf("resolve attachments: %v", err)
+	}
+	if len(images) != 1 {
+		t.Fatalf("split still resolves file-dict images with raw=false, got %v", images)
+	}
+	kept, attached := gateImageAttachments("glm-4-flash@Zhipu", "chat", images)
+	if len(kept) != 0 {
+		t.Fatalf("text-only chat model must not keep images, got %v", kept)
+	}
+	if !attached {
+		t.Fatal("attachment flag must report the pre-drop image so the empty-response fallback stays out of the way")
+	}
+	if len(texts) != 0 {
+		t.Fatalf("expected no text attachments for an image-only upload, got %v", texts)
+	}
+}
+
+// Vision-capable (image2text) models keep every split image, and both
+// split modes resolve file-dict attachments to jpeg data URIs that feed
+// ConvertLastUserMsgToMultimodal.
+func TestGateImageAttachmentsKeepsImagesForVisionModel(t *testing.T) {
+	seedChatImageStorage(t)
+
+	for _, raw := range []bool{false, true} {
+		texts, images, err := splitFileAttachments(permission.WithIdentity(t.Context(), "user-1", ""), []interface{}{chatImageFileDict}, raw)
+		if err != nil {
+			t.Fatalf("resolve attachments: %v", err)
+		}
+		kept, attached := gateImageAttachments("qwen3-vl-plus@Tongyi-Qianwen", "image2text", images)
+		if !attached || len(kept) != 1 {
+			t.Fatalf("raw=%v: vision model must keep the image (kept=%v attached=%v)", raw, kept, attached)
+		}
+		if !strings.HasPrefix(kept[0], "data:image/jpeg;base64,") {
+			t.Fatalf("raw=%v: image not a jpeg data URI: %q", raw, kept[0])
+		}
+		if len(texts) != 0 {
+			t.Fatalf("raw=%v: expected no text attachments, got %v", raw, texts)
+		}
+	}
+}
+
+// The empty-response fallback must not short-circuit image-only requests:
+// the model is the only consumer of the image, so the canned response
+// would swallow it before the multimodal conversion.
+func TestEmptyResponseAppliesRequiresNoAttachments(t *testing.T) {
+	if !emptyResponseApplies(0, "", false) {
+		t.Fatal("no knowledge and no attachments: the fallback applies")
+	}
+	for _, tc := range []struct {
+		name        string
+		knowledges  int
+		attachments string
+		images      bool
+	}{
+		{"retrieval found something", 1, "", false},
+		{"text attachments present", 0, "doc text", false},
+		{"image-only request", 0, "", true},
+	} {
+		if emptyResponseApplies(tc.knowledges, tc.attachments, tc.images) {
+			t.Fatalf("%s: fallback must not apply", tc.name)
+		}
 	}
 }

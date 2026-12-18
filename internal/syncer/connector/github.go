@@ -29,8 +29,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"ragflow/internal/utility"
 )
 
 const (
@@ -245,20 +243,27 @@ func (c *GitHubConnector) listRepos(ctx context.Context) ([]githubRepo, error) {
 		return repos, nil
 	}
 
-	repos, err := c.listRepoEndpoint(ctx, "/orgs/"+url.PathEscape(c.owner)+"/repos")
-	if err == nil {
-		return repos, nil
-	}
-	return c.listRepoEndpoint(ctx, "/users/"+url.PathEscape(c.owner)+"/repos")
+	return c.listOwnerRepos(ctx)
 }
 
-// listRepoEndpoint returns all repos from an org or user endpoint.
-func (c *GitHubConnector) listRepoEndpoint(ctx context.Context, path string) ([]githubRepo, error) {
+// listOwnerRepos enumerates one owner without changing endpoints mid-listing.
+func (c *GitHubConnector) listOwnerRepos(ctx context.Context) ([]githubRepo, error) {
+	owner := url.PathEscape(c.owner)
+	path := "/orgs/" + owner + "/repos"
 	repos := []githubRepo{}
 	for page := 1; ; page++ {
 		query := url.Values{"per_page": {strconv.Itoa(githubItemsPerPage)}, "page": {strconv.Itoa(page)}}
 		var batch []githubRepo
 		headers, err := c.getJSON(ctx, c.apiURL(path, query), &batch)
+		if page == 1 {
+			// A missing organization may be a personal account. A later failure
+			// must not substitute a different list for an incomplete org scan.
+			var apiErr *githubAPIError
+			if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
+				path = "/users/" + owner + "/repos"
+				headers, err = c.getJSON(ctx, c.apiURL(path, query), &batch)
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -385,20 +390,22 @@ func (c *GitHubConnector) getJSON(ctx context.Context, apiURL string, out any) (
 	if c.doJSON != nil {
 		return c.doJSON(ctx, apiURL, out)
 	}
-	hostname, resolvedIP, err := utility.AssertURLSafe(apiURL)
+	resp, err := connectorRequest(ctx, connectorRequestOptions{
+		Method:   http.MethodGet,
+		RawURL:   apiURL,
+		Validate: assertConnectorURLSafeHTTPS,
+		Headers: map[string]string{
+			"Accept":               "application/vnd.github+json",
+			"X-GitHub-Api-Version": "2022-11-28",
+			"Authorization":        "Bearer " + c.token,
+		},
+		Timeout: githubRequestTimeout,
+	})
 	if err != nil {
-		return nil, err
-	}
-	client := utility.PinnedHTTPClient(hostname, resolvedIP, githubRequestTimeout)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	resp, err := client.Do(req)
-	if err != nil {
+		var unsafe *connectorUnsafeURLError
+		if errors.As(err, &unsafe) {
+			return nil, unsafe.Err
+		}
 		return nil, fmt.Errorf("failed to fetch GitHub API: %w", err)
 	}
 	defer resp.Body.Close()

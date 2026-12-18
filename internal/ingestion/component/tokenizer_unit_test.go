@@ -115,9 +115,23 @@ func newStubEmbedder(dim int) *stubEmbedder {
 // (["full_text","embedding"]); callers that need a different mode construct
 // the component directly via NewTokenizerComponent(NewTokenizerComponentWithResolver).
 func withStubEmbedder(t *testing.T, dim int) (*TokenizerComponent, *stubEmbedder) {
+	// Non-empty: the per-chunk cache is skipped unless the dataset reports an
+	// embd_id, so an empty value here would silently disable the cache.
+	embdID := "embd-test"
+	return withStubEmbedderEmbdID(t, dim, &embdID)
+}
+
+// withStubEmbedderEmbdID builds a TokenizerComponent whose resolver reports the
+// value pointed to by embdID at call time. The per-chunk embedding cache keys on
+// that id, so mutating *embdID between two embedChunks passes models "the
+// dataset's embedding model was rebound" — the two passes must then share no
+// cache entry, which is exactly what a stale vector would otherwise cause.
+func withStubEmbedderEmbdID(t *testing.T, dim int, embdID *string) (*TokenizerComponent, *stubEmbedder) {
 	t.Helper()
 	stub := newStubEmbedder(dim)
-	comp, err := NewTokenizerComponentWithResolver(nil, func(ctx context.Context, _, _, _ string) (Embedder, error) { return stub, nil })
+	comp, err := NewTokenizerComponentWithResolver(nil, func(ctx context.Context, _, _ string) (Embedder, string, error) {
+		return stub, *embdID, nil
+	})
 	if err != nil {
 		t.Fatalf("NewTokenizerComponentWithResolver: %v", err)
 	}
@@ -152,7 +166,7 @@ func TestTokenizerComponent_Invoke_EmptyChunks(t *testing.T) {
 	c, stub := withStubEmbedder(t, 4)
 	_ = stub
 
-	out, err := c.Invoke(context.Background(), nil, map[string]any{
+	out, err := c.Invoke(t.Context(), nil, map[string]any{
 		"kb_id":         "kb-1",
 		"output_format": "chunks",
 		"chunks":        []map[string]any{},
@@ -160,7 +174,10 @@ func TestTokenizerComponent_Invoke_EmptyChunks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Invoke: %v", err)
 	}
-	chunks, _ := out["chunks"].([]map[string]any)
+	chunks, ok := schema.ChunkCarrierToMaps(out["chunks"])
+	if !ok {
+		t.Fatalf("chunks carrier missing or invalid: %v", out["chunks"])
+	}
 	if len(chunks) != 0 {
 		t.Errorf("chunks len = %d, want 0", len(chunks))
 	}
@@ -170,9 +187,6 @@ func TestTokenizerComponent_Invoke_EmptyChunks(t *testing.T) {
 	if got := out["embedding_token_consumption"]; got != 0 {
 		t.Errorf("embedding_token_consumption = %v, want 0", got)
 	}
-	if out["output_format"] != "chunks" {
-		t.Errorf("output_format = %v, want chunks", out["output_format"])
-	}
 }
 
 // TestTokenizerComponent_Invoke_NilChunks covers the nil-input
@@ -181,13 +195,16 @@ func TestTokenizerComponent_Invoke_EmptyChunks(t *testing.T) {
 func TestTokenizerComponent_Invoke_NilChunks(t *testing.T) {
 	c, stub := withStubEmbedder(t, 4)
 	_ = stub
-	out, err := c.Invoke(context.Background(), nil, map[string]any{
+	out, err := c.Invoke(t.Context(), nil, map[string]any{
 		"output_format": "chunks",
 	})
 	if err != nil {
 		t.Fatalf("Invoke: %v", err)
 	}
-	chunks, _ := out["chunks"].([]map[string]any)
+	chunks, ok := schema.ChunkCarrierToMaps(out["chunks"])
+	if !ok {
+		t.Fatalf("chunks carrier missing or invalid: %v", out["chunks"])
+	}
 	if len(chunks) != 0 {
 		t.Errorf("chunks len = %d, want 0", len(chunks))
 	}
@@ -196,13 +213,13 @@ func TestTokenizerComponent_Invoke_NilChunks(t *testing.T) {
 func TestTokenizerComponent_Invoke_EmbeddingOnly(t *testing.T) {
 	cIntf, err := NewTokenizerComponentWithResolver(map[string]any{
 		"search_method": []any{"embedding"},
-	}, func(ctx context.Context, _, _, _ string) (Embedder, error) {
-		return newStubEmbedder(4), nil
+	}, func(ctx context.Context, _, _ string) (Embedder, string, error) {
+		return newStubEmbedder(4), "", nil
 	})
 	if err != nil {
 		t.Fatalf("NewTokenizerComponentWithResolver: %v", err)
 	}
-	out, err := cIntf.(*TokenizerComponent).Invoke(context.Background(), nil, map[string]any{
+	out, err := cIntf.(*TokenizerComponent).Invoke(t.Context(), nil, map[string]any{
 		"name":          "doc.pdf",
 		"kb_id":         "kb-1",
 		"output_format": "chunks",
@@ -211,7 +228,7 @@ func TestTokenizerComponent_Invoke_EmbeddingOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Invoke: %v", err)
 	}
-	got, _ := out["chunks"].([]map[string]any)
+	got, _ := schema.ChunkCarrierToMaps(out["chunks"])
 	if len(got) != 1 {
 		t.Fatalf("chunks len = %d, want 1", len(got))
 	}
@@ -226,11 +243,75 @@ func TestTokenizerComponent_Invoke_EmbeddingOnly(t *testing.T) {
 	}
 }
 
+func TestTokenizerComponent_FullTextIncludesMediaContext(t *testing.T) {
+	tokenizer.SetEngineType("infinity")
+	defer tokenizer.SetEngineType("")
+
+	comp, err := NewTokenizerComponent(map[string]any{
+		"search_method": []any{"full_text"},
+	})
+	if err != nil {
+		t.Fatalf("NewTokenizerComponent: %v", err)
+	}
+	out, err := comp.(*TokenizerComponent).Invoke(t.Context(), nil, map[string]any{
+		"name":          "report.pdf",
+		"output_format": "chunks",
+		"chunks": []map[string]any{
+			{
+				"text":          "table body",
+				"context_above": "above ",
+				"context_below": " below",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	chunks, _ := schema.ChunkCarrierToMaps(out["chunks"])
+	if got := chunks[0]["content_ltks"]; got != "above table body below" {
+		t.Fatalf("content_ltks = %q, want contextual text", got)
+	}
+	if got := chunks[0]["content_sm_ltks"]; got != "above table body below" {
+		t.Fatalf("content_sm_ltks = %q, want contextual text", got)
+	}
+}
+
+func TestTokenizerComponent_EmbeddingIncludesMediaContext(t *testing.T) {
+	stub := newStubEmbedder(3)
+	comp, err := NewTokenizerComponentWithResolver(
+		map[string]any{"search_method": []any{"embedding"}},
+		func(context.Context, string, string) (Embedder, string, error) {
+			return stub, "", nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("NewTokenizerComponentWithResolver: %v", err)
+	}
+	_, err = comp.(*TokenizerComponent).Invoke(t.Context(), nil, map[string]any{
+		"output_format": "chunks",
+		"chunks": []map[string]any{{
+			"text":          "table body",
+			"context_above": "above ",
+			"context_below": " below",
+		}},
+		"kb_id": "kb-1",
+	})
+	if err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	if len(stub.callInputs) != 1 || len(stub.callInputs[0]) != 1 {
+		t.Fatalf("embedder calls = %#v, want one content input", stub.callInputs)
+	}
+	if got := stub.callInputs[0][0]; got != "above table body below" {
+		t.Fatalf("embedding input = %q, want contextual text", got)
+	}
+}
+
 // TestTokenizerComponent_Embedding_ZeroChunksStillEmitsConsumptionZero uses an
 // empty chunk list, so tokenizeChunks is a no-op and the C++ pool is not needed.
 func TestTokenizerComponent_Embedding_ZeroChunksStillEmitsConsumptionZero(t *testing.T) {
 	c, stub := withStubEmbedder(t, 2)
-	out, err := c.Invoke(context.Background(), nil, map[string]any{
+	out, err := c.Invoke(t.Context(), nil, map[string]any{
 		"name":          "doc.pdf",
 		"kb_id":         "kb-1",
 		"output_format": "chunks",
@@ -259,7 +340,7 @@ func TestTokenizerComponent_InputsOutputs_NonEmpty(t *testing.T) {
 	if len(outs) == 0 {
 		t.Error("Outputs() empty")
 	}
-	for _, key := range []string{"chunks", "output_format"} {
+	for _, key := range []string{"chunks"} {
 		if _, ok := outs[key]; !ok {
 			t.Errorf("Outputs() missing %q", key)
 		}
@@ -296,6 +377,39 @@ func TestTokenizerComponent_NewTokenizerComponent_Defaults(t *testing.T) {
 	}
 	if len(tc.param.SearchMethod) != 2 {
 		t.Errorf("search_method len = %d, want 2", len(tc.param.SearchMethod))
+	}
+}
+
+// TestTokenizerComponent_NewTokenizerComponent_FieldsReplaceDefault
+// verifies that a caller-supplied fields value is the full set, not an
+// addition to the ["text"] default, and that an empty value keeps it.
+func TestTokenizerComponent_NewTokenizerComponent_FieldsReplaceDefault(t *testing.T) {
+	cases := []struct {
+		name   string
+		fields any
+		want   []string
+	}{
+		{name: "string", fields: "summary", want: []string{"summary"}},
+		{name: "string slice", fields: []string{"text"}, want: []string{"text"}},
+		{name: "any slice", fields: []any{"keywords", "summary"}, want: []string{"keywords", "summary"}},
+		{name: "empty string slice", fields: []string{}, want: []string{"text"}},
+		{name: "empty any slice", fields: []any{}, want: []string{"text"}},
+		{name: "blank string", fields: "", want: []string{"text"}},
+		{name: "blank entries dropped", fields: []any{"keywords", ""}, want: []string{"keywords"}},
+		{name: "whitespace string", fields: "   ", want: []string{"text"}},
+		{name: "whitespace trimmed", fields: []string{" summary ", "  "}, want: []string{"summary"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := NewTokenizerComponent(map[string]any{"fields": tc.fields})
+			if err != nil {
+				t.Fatalf("NewTokenizerComponent: %v", err)
+			}
+			got := c.(*TokenizerComponent).param.Fields
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("fields = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -352,13 +466,13 @@ func TestValidateTokenizerOutputs_SymbolOnlyContentLtksIsEmptyFails(t *testing.T
 // Tokenizer-(T)1: the tokenizer emits chunks via schema.ChunkDocsToMaps
 // (ChunkDoc.ToMap), which must carry the raw `positions` / `_pdf_positions`
 // through untouched so the downstream executor stage
-// (internal/ingestion/task processChunkPositions → AddPositions) can convert
+// (internal/ingestion/task processChunkPositions → addPDFPositions) can convert
 // them into position_int / page_num_int / top_int exactly once. This does NOT
 // require the C++ analyzer pool, so it runs under plain `go test`.
 func TestChunkDocsToMaps_PreservesPDFPositions(t *testing.T) {
 	pos := json.RawMessage(`[[1,10,20,30,40],[2,15,25,35,45]]`)
 	chunks := []schema.ChunkDoc{
-		{Text: "PDF paragraph", DocType: "text", CKType: "text",
+		{Text: "PDF paragraph", DocType: "text",
 			Positions: pos, PDFPositions: pos},
 	}
 	maps := schema.ChunkDocsToMaps(chunks)
@@ -460,7 +574,7 @@ func TestChunkOrderInt_EmbeddingOnly(t *testing.T) {
 	stub := newStubEmbedder(3)
 	comp, err := NewTokenizerComponentWithResolver(
 		map[string]any{"search_method": []string{"embedding"}, "fields": []string{"text"}},
-		func(ctx context.Context, _, _, _ string) (Embedder, error) { return stub, nil },
+		func(ctx context.Context, _, _ string) (Embedder, string, error) { return stub, "", nil },
 	)
 	if err != nil {
 		t.Fatalf("NewTokenizerComponentWithResolver: %v", err)
@@ -473,11 +587,11 @@ func TestChunkOrderInt_EmbeddingOnly(t *testing.T) {
 			{"text": "second chunk", "doc_type_kwd": "text"},
 		},
 	}
-	out, err := comp.Invoke(context.Background(), nil, inputs)
+	out, err := comp.Invoke(t.Context(), nil, inputs)
 	if err != nil {
 		t.Fatalf("Invoke: %v", err)
 	}
-	chunks := out["chunks"].([]map[string]any)
+	chunks, _ := schema.ChunkCarrierToMaps(out["chunks"])
 	if len(chunks) != 2 {
 		t.Fatalf("want 2 chunks, got %d", len(chunks))
 	}
@@ -493,33 +607,26 @@ func TestChunkOrderInt_EmbeddingOnly(t *testing.T) {
 }
 
 // TestChunksFromTokenizerUpstream_FiltersPhantomChunks covers A5 at the
-// pipeline level: a chunk is dropped only when BOTH text and
-// content_with_weight are empty. Blocks that carry only image / summary /
-// questions / nothing are dropped (they produce no retrievable content),
-// while a content_with_weight-only block is kept (Parser path; normalize
-// backfills text). Deliberate deviation from Python's "filter None only"
-// rule — user value (retrievable content) wins.
+// pipeline level: a chunk is dropped when canonical "text" is empty.
 func TestChunksFromTokenizerUpstream_FiltersPhantomChunks(t *testing.T) {
-	// JSON path: 6 items. Only the text block and the content_with_weight
-	// block survive; the other four are dropped by the A5 gate.
 	items := []map[string]any{
 		{"text": "valid chunk", "doc_type_kwd": "text"}, // keep
-		{"image": "data:image/png;base64,abc"},          // drop: no text, no content_with_weight
+		{"image": "data:image/png;base64,abc"},          // drop
 		{"summary": "a summary"},                        // drop
 		{"questions": "q1"},                             // drop
-		{"content_with_weight": "weighted"},             // keep (text backfilled by normalize)
+		{"content_with_weight": "weighted"},             // drop: storage field, not canonical text
 		{},                                              // drop: empty
 	}
 	// Use embedding-only mode to avoid CGo tokenizer dependency.
 	stub := newStubEmbedder(3)
 	comp, err := NewTokenizerComponentWithResolver(
 		map[string]any{"search_method": []string{"embedding"}, "fields": []string{"text"}},
-		func(ctx context.Context, _, _, _ string) (Embedder, error) { return stub, nil },
+		func(ctx context.Context, _, _ string) (Embedder, string, error) { return stub, "", nil },
 	)
 	if err != nil {
 		t.Fatalf("NewTokenizerComponentWithResolver: %v", err)
 	}
-	out, err := comp.Invoke(context.Background(), nil, map[string]any{
+	out, err := comp.Invoke(t.Context(), nil, map[string]any{
 		"name":          "doc.pdf",
 		"output_format": "json",
 		"json":          items,
@@ -527,17 +634,42 @@ func TestChunksFromTokenizerUpstream_FiltersPhantomChunks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Invoke: %v", err)
 	}
-	chunks := out["chunks"].([]map[string]any)
-	// A5 keeps only the text block and the content_with_weight block.
-	if len(chunks) != 2 {
-		t.Fatalf("want 2 chunks (4 phantoms filtered), got %d: %#v", len(chunks), chunks)
+	chunks, _ := schema.ChunkCarrierToMaps(out["chunks"])
+	if len(chunks) != 1 {
+		t.Fatalf("want 1 chunk (5 phantoms filtered), got %d: %#v", len(chunks), chunks)
 	}
-	// Surviving chunks, in upstream order.
 	if chunks[0]["text"] != "valid chunk" {
 		t.Errorf("chunk 0 text = %q, want %q", chunks[0]["text"], "valid chunk")
 	}
-	if chunks[1]["text"] != "weighted" {
-		t.Errorf("chunk 1 text = %q, want %q (content_with_weight backfilled to text)", chunks[1]["text"], "weighted")
+}
+
+func TestTokenizerComponent_KeepsContextOnlyMediaChunk(t *testing.T) {
+	tokenizer.SetEngineType("infinity")
+	defer tokenizer.SetEngineType("")
+
+	comp, err := NewTokenizerComponent(map[string]any{
+		"search_method": []any{"full_text"},
+	})
+	if err != nil {
+		t.Fatalf("NewTokenizerComponent: %v", err)
+	}
+	out, err := comp.(*TokenizerComponent).Invoke(t.Context(), nil, map[string]any{
+		"name":          "report.pdf",
+		"output_format": "chunks",
+		"chunks": []map[string]any{{
+			"image":         "data:image/png;base64,placeholder",
+			"context_above": "figure description",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	chunks, _ := schema.ChunkCarrierToMaps(out["chunks"])
+	if len(chunks) != 1 {
+		t.Fatalf("chunks = %#v, want context-bearing media chunk retained", chunks)
+	}
+	if got := chunks[0]["content_ltks"]; got != "figure description" {
+		t.Fatalf("content_ltks = %q, want media context", got)
 	}
 }
 
@@ -566,34 +698,28 @@ func TestChunkOrderInt_AllPathsUnconditional(t *testing.T) {
 		wantChunks   int
 	}{
 		{"chunks/full_text", []string{"full_text"},
-			map[string]any{"output_format": "chunks", "chunks": textChunks}, 3},
+			map[string]any{"chunks": textChunks}, 3},
 		{"chunks/embedding", []string{"embedding"},
-			map[string]any{"output_format": "chunks", "chunks": textChunks}, 3},
+			map[string]any{"chunks": textChunks}, 3},
 		{"chunks/full_text+embedding", []string{"full_text", "embedding"},
-			map[string]any{"output_format": "chunks", "chunks": textChunks}, 3},
+			map[string]any{"chunks": textChunks}, 3},
 		{"json/full_text", []string{"full_text"},
-			map[string]any{"output_format": "json", "json": jsonChunks}, 3},
-		{"markdown/full_text", []string{"full_text"},
-			map[string]any{"output_format": "markdown", "markdown": "# H\n\nbody one\n\nbody two"}, 1},
-		{"text/full_text", []string{"full_text"},
-			map[string]any{"output_format": "text", "text": "body text"}, 1},
-		{"html/full_text", []string{"full_text"},
-			map[string]any{"output_format": "html", "html": "<p>body text</p>"}, 1},
+			map[string]any{"json": jsonChunks}, 3},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			comp, err := NewTokenizerComponentWithResolver(
 				map[string]any{"search_method": tc.searchMethod, "fields": []string{"text"}},
-				func(ctx context.Context, _, _, _ string) (Embedder, error) { return stub, nil },
+				func(ctx context.Context, _, _ string) (Embedder, string, error) { return stub, "", nil },
 			)
 			if err != nil {
 				t.Fatalf("NewTokenizerComponentWithResolver: %v", err)
 			}
-			out, err := comp.Invoke(context.Background(), nil, tc.inputs)
+			out, err := comp.Invoke(t.Context(), nil, tc.inputs)
 			if err != nil {
 				t.Fatalf("Invoke: %v", err)
 			}
-			chunks := out["chunks"].([]map[string]any)
+			chunks, _ := schema.ChunkCarrierToMaps(out["chunks"])
 			if len(chunks) != tc.wantChunks {
 				t.Fatalf("want %d chunks, got %d: %#v", tc.wantChunks, len(chunks), chunks)
 			}
@@ -627,7 +753,7 @@ func TestChunkOrderInt_A5FilterKeepsSequenceContiguous(t *testing.T) {
 	stub := newStubEmbedder(8)
 	comp, err := NewTokenizerComponentWithResolver(
 		map[string]any{"search_method": []string{"full_text", "embedding"}, "fields": []string{"text"}},
-		func(ctx context.Context, _, _, _ string) (Embedder, error) { return stub, nil },
+		func(ctx context.Context, _, _ string) (Embedder, string, error) { return stub, "", nil },
 	)
 	if err != nil {
 		t.Fatalf("NewTokenizerComponentWithResolver: %v", err)
@@ -638,7 +764,7 @@ func TestChunkOrderInt_A5FilterKeepsSequenceContiguous(t *testing.T) {
 		{"questions": "orphan question"}, // dropped: no retrievable content
 		{"text": "second"},
 	}
-	out, err := comp.Invoke(context.Background(), nil, map[string]any{
+	out, err := comp.Invoke(t.Context(), nil, map[string]any{
 		"name":          "doc.pdf",
 		"output_format": "chunks",
 		"chunks":        items,
@@ -646,7 +772,7 @@ func TestChunkOrderInt_A5FilterKeepsSequenceContiguous(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Invoke: %v", err)
 	}
-	chunks := out["chunks"].([]map[string]any)
+	chunks, _ := schema.ChunkCarrierToMaps(out["chunks"])
 	if len(chunks) != 2 {
 		t.Fatalf("want 2 surviving chunks, got %d: %#v", len(chunks), chunks)
 	}
@@ -685,7 +811,7 @@ func TestTokenizerComponent_ImportantKwd_CommaOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewTokenizerComponent: %v", err)
 	}
-	out, err := c.Invoke(context.Background(), nil, map[string]any{
+	out, err := c.Invoke(t.Context(), nil, map[string]any{
 		"output_format": "chunks",
 		"chunks": []map[string]any{
 			{"text": "doc body", "keywords": "kw1,kw2;kw3，kw4"},
@@ -694,7 +820,7 @@ func TestTokenizerComponent_ImportantKwd_CommaOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Invoke: %v", err)
 	}
-	got, ok := out["chunks"].([]map[string]any)
+	got, ok := schema.ChunkCarrierToMaps(out["chunks"])
 	if !ok || len(got) != 1 {
 		t.Fatalf("chunks = %v, want 1 chunk", out["chunks"])
 	}
@@ -738,7 +864,7 @@ func TestTokenizerComponent_ImportantKwd_PreservesEmptyElements(t *testing.T) {
 	}
 
 	// Middle empty element must be preserved (["a","","b"]), not dropped.
-	out, err := c.Invoke(context.Background(), nil, map[string]any{
+	out, err := c.Invoke(t.Context(), nil, map[string]any{
 		"output_format": "chunks",
 		"chunks": []map[string]any{
 			{"text": "doc body", "keywords": "a,,b"},
@@ -747,7 +873,7 @@ func TestTokenizerComponent_ImportantKwd_PreservesEmptyElements(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Invoke: %v", err)
 	}
-	got, ok := out["chunks"].([]map[string]any)
+	got, ok := schema.ChunkCarrierToMaps(out["chunks"])
 	if !ok || len(got) != 1 {
 		t.Fatalf("chunks = %v, want 1 chunk", out["chunks"])
 	}
@@ -769,7 +895,7 @@ func TestTokenizerComponent_ImportantKwd_PreservesEmptyElements(t *testing.T) {
 	// non-empty keywords field (tokenizer.go:682), so important_kwd is left
 	// unset (nil) rather than materialized as an empty array. Downstream
 	// indexing treats a missing important_kwd as "no keywords", which is safe.
-	outEmpty, err := c.Invoke(context.Background(), nil, map[string]any{
+	outEmpty, err := c.Invoke(t.Context(), nil, map[string]any{
 		"output_format": "chunks",
 		"chunks": []map[string]any{
 			{"text": "doc body", "keywords": ""},
@@ -778,7 +904,7 @@ func TestTokenizerComponent_ImportantKwd_PreservesEmptyElements(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Invoke(empty keywords): %v", err)
 	}
-	gotEmpty, ok := outEmpty["chunks"].([]map[string]any)
+	gotEmpty, ok := schema.ChunkCarrierToMaps(outEmpty["chunks"])
 	if !ok || len(gotEmpty) != 1 {
 		t.Fatalf("empty chunks = %v, want 1 chunk", outEmpty["chunks"])
 	}
@@ -853,7 +979,7 @@ func TestTokenizerComponent_ImportantKwd_Bounded(t *testing.T) {
 	}
 
 	oversized := strings.Repeat("x", 40000)
-	out, err := c.Invoke(context.Background(), nil, map[string]any{
+	out, err := c.Invoke(t.Context(), nil, map[string]any{
 		"output_format": "chunks",
 		"chunks": []map[string]any{
 			{"text": "doc body", "keywords": "normal," + oversized + ",中文字"},
@@ -862,7 +988,7 @@ func TestTokenizerComponent_ImportantKwd_Bounded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Invoke: %v", err)
 	}
-	got, ok := out["chunks"].([]map[string]any)
+	got, ok := schema.ChunkCarrierToMaps(out["chunks"])
 	if !ok || len(got) != 1 {
 		t.Fatalf("chunks = %v, want 1 chunk", out["chunks"])
 	}
@@ -893,37 +1019,5 @@ func TestTokenizerComponent_ImportantKwd_Bounded(t *testing.T) {
 // EMPTY slice so the downstream "chunks" key is present as [].
 //
 // No-tag unit test: textPayloadToChunks is a pure function, no CGo pool needed.
-func TestTextPayloadToChunks_B1B2(t *testing.T) {
-	// B1: a real payload yields exactly one chunk with the text preserved.
-	payload := "plain payload body"
-	got := textPayloadToChunks(&payload)
-	if len(got) != 1 {
-		t.Fatalf("non-empty payload: len(chunks) = %d, want 1", len(got))
-	}
-	if got[0].Text != payload {
-		t.Errorf("chunk text = %q, want %q", got[0].Text, payload)
-	}
-
-	// B2: empty/whitespace/nil payloads must still return a non-nil EMPTY
-	// slice (so the chunks key is present as [] downstream), never nil.
-	for _, tc := range []struct {
-		name string
-		in   *string
-	}{
-		{"empty string", ptr("")},
-		{"whitespace only", ptr("   \n\t  ")},
-		{"nil pointer", nil},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			out := textPayloadToChunks(tc.in)
-			if out == nil {
-				t.Fatalf("textPayloadToChunks(%s) = nil, want non-nil empty slice", tc.name)
-			}
-			if len(out) != 0 {
-				t.Errorf("textPayloadToChunks(%s) len = %d, want 0", tc.name, len(out))
-			}
-		})
-	}
-}
 
 func ptr(s string) *string { return &s }

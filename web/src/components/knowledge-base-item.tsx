@@ -43,7 +43,10 @@ function DatasetLabel({ text }: { text: string }) {
   );
 }
 
-export function useDisableDifferenceEmbeddingDataset(name: string) {
+export function useDisableDifferenceEmbeddingDataset(
+  name: string,
+  accessUserId?: string,
+) {
   const form = useFormContext();
   const datasetId = useWatch({ name, control: form.control });
   const [searchString, setSearchString] = useState('');
@@ -53,7 +56,13 @@ export function useDisableDifferenceEmbeddingDataset(name: string) {
     loading,
     handleScroll,
     hasNextPage,
-  } = useFetchKnowledgeList(false, debouncedSearchString);
+  } = useFetchKnowledgeList(
+    false,
+    debouncedSearchString,
+    undefined,
+    undefined,
+    accessUserId,
+  );
   const selectedDatasetIds = useMemo(
     () => (Array.isArray(datasetId) ? datasetId : []),
     [datasetId],
@@ -63,7 +72,10 @@ export function useDisableDifferenceEmbeddingDataset(name: string) {
   // pages, filtered out by the search box), so resolve them by ID to echo
   // their names back in the form field. A dataset that has been deleted
   // comes back missing and its badge falls back to the raw id.
-  const { data: selectedDatasets } = useFetchDatasetsByIds(selectedDatasetIds);
+  const { data: selectedDatasets } = useFetchDatasetsByIds(
+    selectedDatasetIds,
+    accessUserId,
+  );
 
   const datasetList = useMemo(() => {
     return Array.from(
@@ -81,7 +93,9 @@ export function useDisableDifferenceEmbeddingDataset(name: string) {
   // (e.g. "BAAI/bge-m3@renew@SILICONFLOW" vs "BAAI/bge-m3@COPY@SILICONFLOW").
   const selectedEmbedBaseName = useMemo(() => {
     const data = datasetList?.find((item) => item.id === datasetId?.[0]);
-    return getEmbeddingBaseName(data?.embedding_model);
+    return getEmbeddingBaseName(
+      data?.embedding_model_name || data?.embedding_model,
+    );
   }, [datasetId, datasetList]);
 
   const nextOptions = useMemo(() => {
@@ -112,8 +126,9 @@ export function useDisableDifferenceEmbeddingDataset(name: string) {
           item.chunk_count === 0 ||
           item.chunk_method === DocumentParserType.Tag ||
           (selectedEmbedBaseName !== '' &&
-            getEmbeddingBaseName(item.embedding_model) !==
-              selectedEmbedBaseName),
+            getEmbeddingBaseName(
+              item.embedding_model_name || item.embedding_model,
+            ) !== selectedEmbedBaseName),
       };
     });
   }, [datasetList, selectedEmbedBaseName]);
@@ -135,11 +150,15 @@ export function useDisableDifferenceEmbeddingDataset(name: string) {
 export function KnowledgeBaseFormField({
   showVariable = false,
   name = 'dataset_ids',
+  label,
   required = false,
+  accessUserId,
 }: {
   showVariable?: boolean;
   name?: string;
+  label?: ReactNode;
   required?: boolean;
+  accessUserId?: string;
 }) {
   const { t } = useTranslation();
 
@@ -150,7 +169,7 @@ export function KnowledgeBaseFormField({
     searchString,
     handleScroll,
     hasNextPage,
-  } = useDisableDifferenceEmbeddingDataset(name);
+  } = useDisableDifferenceEmbeddingDataset(name, accessUserId);
 
   const nextOptions = buildQueryVariableOptionsByShowVariable(showVariable)();
 
@@ -199,13 +218,14 @@ export function KnowledgeBaseFormField({
       name={name}
       tooltip={t('chat.knowledgeBasesTip')}
       required={required}
-      label={t('chat.knowledgeBases')}
+      label={label ?? t('chat.knowledgeBases')}
     >
       {(field) => (
         <MultiSelect
           data-testid="chat-datasets-combobox"
           options={options}
           onValueChange={field.onChange}
+          disabled={field.disabled}
           placeholder={t('chat.knowledgeBasesPlaceholder')}
           variant="inverted"
           maxCount={100}

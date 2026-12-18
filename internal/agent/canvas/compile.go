@@ -1,3 +1,19 @@
+//
+//  Copyright 2026 The InfiniFlow Authors. All Rights Reserved.
+//
+//  Licensed under the Apache License, Version 2.0 (the "License");
+//  you may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+//
+
 // Package canvas — compile entry.
 //
 // Compile turns a Canvas (DSL) into a CompiledCanvas: a compiled
@@ -20,13 +36,11 @@ import (
 )
 
 // CheckPointStore is the minimal interface Compile needs at compile time.
-// RedisCheckPointStore satisfies this; tests can pass any in-memory
-// implementation. Matches eino's compose.CheckPointStore (an alias for
-// core.CheckPointStore) and adds a Delete method.
+// KvrocksCheckPointStore satisfies this; tests can pass any in-memory
+// implementation. It matches eino's compose.CheckPointStore.
 type CheckPointStore interface {
 	Get(ctx context.Context, id string) ([]byte, bool, error)
 	Set(ctx context.Context, id string, payload []byte) error
-	Delete(ctx context.Context, id string) error
 }
 
 // StateSerializer is the minimal interface Compile needs. The
@@ -175,7 +189,7 @@ func Compile(ctx context.Context, c *Canvas, opts ...CompileOption) (*CompiledCa
 			}
 		}
 		if n > 0 {
-			common.Info("canvas: Compile received Canvas with legacy LoopItem/IterationItem/Iteration nodes; this path bypassed dsl.NormalizeForCanvas — the fold step is not applied", zap.Int("n", n))
+			common.Info("agent: Compile received Canvas with legacy LoopItem/IterationItem/Iteration nodes; this path bypassed dsl.NormalizeForCanvas — the fold step is not applied", zap.Int("n", n))
 		}
 	}
 
@@ -208,7 +222,7 @@ func Compile(ctx context.Context, c *Canvas, opts ...CompileOption) (*CompiledCa
 			}
 		}
 		if len(bad) > 0 {
-			return nil, fmt.Errorf("canvas: Compile: WithInterruptAfterNonTerminalCpn forbids UserFillUp/legacy-no-op nodes %v (plan §4.2.b): ingestion has no user to fill up and no-op nodes do not report progress, breaking the resume/percent invariant", bad)
+			return nil, fmt.Errorf("agent: Compile: WithInterruptAfterNonTerminalCpn forbids UserFillUp/legacy-no-op nodes %v (plan §4.2.b): ingestion has no user to fill up and no-op nodes do not report progress, breaking the resume/percent invariant", bad)
 		}
 	}
 
@@ -222,19 +236,15 @@ func Compile(ctx context.Context, c *Canvas, opts ...CompileOption) (*CompiledCa
 
 	wf, err := BuildWorkflow(ctx, c)
 	if err != nil {
-		return nil, fmt.Errorf("canvas: build workflow: %w", err)
+		return nil, fmt.Errorf("agent: build workflow: %w", err)
 	}
 
 	compileOpts := make([]compose.GraphCompileOption, 0, 4)
 	if cfg.Store != nil {
-		// eino's compose.WithCheckPointStore expects compose.CheckPointStore
-		// (no Delete). Our CheckPointStore adds Delete; pass an adapter
-		// that drops it. RunTracker doesn't call Delete on this
-		// path — it deletes the agent:cp:* key via a separate Redis call.
-		compileOpts = append(compileOpts, compose.WithCheckPointStore(checkPointAdapter{cfg.Store}))
+		compileOpts = append(compileOpts, compose.WithCheckPointStore(cfg.Store))
 	}
 	if cfg.Serializer != nil {
-		compileOpts = append(compileOpts, compose.WithSerializer(serializerAdapter{cfg.Serializer}))
+		compileOpts = append(compileOpts, compose.WithSerializer(cfg.Serializer))
 	}
 	if len(cfg.InterruptBefore) > 0 {
 		compileOpts = append(compileOpts, compose.WithInterruptBeforeNodes(cfg.InterruptBefore))
@@ -255,7 +265,7 @@ func Compile(ctx context.Context, c *Canvas, opts ...CompileOption) (*CompiledCa
 
 	runnable, err := wf.Compile(ctx, compileOpts...)
 	if err != nil {
-		return nil, fmt.Errorf("canvas: eino compile: %w", err)
+		return nil, fmt.Errorf("agent: eino compile: %w", err)
 	}
 	return &CompiledCanvas{Workflow: runnable, CheckPointID: cfg.CheckPointID}, nil
 }
@@ -298,38 +308,5 @@ func computeNonTerminalCpnIDs(c *Canvas) []string {
 // caller-supplied InterruptAfter list without registering a node twice in
 // the same WithInterruptAfterNodes call.
 func dedupeStrings(in []string) []string {
-	if len(in) == 0 {
-		return in
-	}
-	seen := make(map[string]bool, len(in))
-	out := make([]string, 0, len(in))
-	for _, s := range in {
-		if seen[s] {
-			continue
-		}
-		seen[s] = true
-		out = append(out, s)
-	}
-	return out
+	return common.Deduplicate(in)
 }
-
-// checkPointAdapter drops the Delete method that compose.CheckPointStore
-// does not declare. The RedisCheckPointStore in this package has deleted;
-// the adapter is a thin passthrough.
-type checkPointAdapter struct{ inner CheckPointStore }
-
-func (a checkPointAdapter) Get(ctx context.Context, id string) ([]byte, bool, error) {
-	return a.inner.Get(ctx, id)
-}
-func (a checkPointAdapter) Set(ctx context.Context, id string, payload []byte) error {
-	return a.inner.Set(ctx, id, payload)
-}
-
-// serializerAdapter exposes the eino-shaped Serializer (Marshal/Unmarshal,
-// no context). The CanvasStateSerializer in this package matches the
-// same shape, so
-// the adapter is a passthrough.
-type serializerAdapter struct{ inner StateSerializer }
-
-func (a serializerAdapter) Marshal(v any) ([]byte, error)   { return a.inner.Marshal(v) }
-func (a serializerAdapter) Unmarshal(b []byte, v any) error { return a.inner.Unmarshal(b, v) }

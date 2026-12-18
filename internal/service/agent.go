@@ -21,8 +21,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"ragflow/internal/license"
+
+	"ragflow/internal/permission"
 	"ragflow/internal/service/file"
-	"ragflow/internal/utility"
 	"reflect"
 	"sort"
 	"strings"
@@ -35,13 +38,17 @@ import (
 	"gorm.io/gorm"
 
 	"ragflow/internal/agent/canvas"
+	"ragflow/internal/agent/component"
 	"ragflow/internal/agent/runtime"
 	agentsandbox "ragflow/internal/agent/sandbox"
 	agenttool "ragflow/internal/agent/tool"
 	"ragflow/internal/common"
+	"ragflow/internal/compliance"
 	"ragflow/internal/dao"
 	"ragflow/internal/entity"
+	permissionresponse "ragflow/internal/permission/response"
 	"ragflow/internal/tokenizer"
+	"ragflow/internal/utility"
 
 	dslpkg "ragflow/internal/agent/dsl"
 )
@@ -63,13 +70,10 @@ type webhookPayloadKey struct{}
 // have permission..." — the choice must stay at the HTTP layer where
 // each handler knows its own spec.
 //
-// Mirrors python: api/apps/restful_apis/agent_api.py:1570
-// (`UserCanvasService.get_by_id(agent_id)`), with the same IDOR guard
-// the chat handler uses.
-func (s *AgentService) LoadCanvasByID(
-	ctx context.Context, userID, canvasID string,
-) (*entity.UserCanvas, error) {
-	return s.loadCanvasForUser(ctx, userID, canvasID)
+// The read uses the same IDOR guard the chat handler uses: a canvas owned
+// by another tenant is reported as not found.
+func (s *AgentService) LoadCanvasByID(ctx context.Context, canvasID string) (*entity.UserCanvas, error) {
+	return s.loadCanvasForUser(ctx, canvasID, permission.OperationRead)
 }
 
 // RunAgentWithWebhook is a thin wrapper over RunAgent that attaches the
@@ -79,19 +83,18 @@ func (s *AgentService) LoadCanvasByID(
 // The payload is intentionally passed via context value (rather than a new
 // RunAgent parameter) to keep the public RunAgent signature stable for
 // the existing chat tests.
-//
-// Mirrors python: api/apps/restful_apis/agent_api.py:2125
-// (`canvas.run(..., webhook_payload=clean_request)`).
 func (s *AgentService) RunAgentWithWebhook(
-	ctx context.Context, userID, canvasID string, payload map[string]any,
+	ctx context.Context, canvasID string, payload map[string]any,
 ) (<-chan canvas.RunEvent, error) {
 	if payload != nil {
 		ctx = context.WithValue(ctx, webhookPayloadKey{}, payload)
 	}
-	return s.RunAgent(ctx, userID, canvasID, AgentSessionIDFromContext(ctx), "", "", nil)
+	return s.RunAgent(ctx, canvasID, AgentSessionIDFromContext(ctx), "", "", nil)
 }
 
 type agentSessionIDContextKey struct{}
+
+type agentChannelNameContextKey struct{}
 
 type openAICompatMessagesContextKey struct{}
 
@@ -108,6 +111,24 @@ func AgentSessionIDFromContext(ctx context.Context) string {
 	}
 	sessionID, _ := ctx.Value(agentSessionIDContextKey{}).(string)
 	return sessionID
+}
+
+// withAgentChannelName lets a chat-channel boundary record the channel name so
+// the session RunAgent creates carries it in its display name.
+func withAgentChannelName(ctx context.Context, channelName string) context.Context {
+	name := strings.TrimSpace(channelName)
+	if name == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, agentChannelNameContextKey{}, name)
+}
+
+func agentChannelNameFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	name, _ := ctx.Value(agentChannelNameContextKey{}).(string)
+	return name
 }
 
 // WithOpenAICompatMessages attaches the complete OpenAI messages list to an
@@ -313,26 +334,15 @@ func splitMessageContent(content string) []string {
 	return chunks
 }
 
-// ErrAgentNotOwner is returned by DeleteAgent when the canvas exists and
-// is accessible to the caller but is owned by a different user. It maps
-// to the Python "Only the owner of the agent is authorized for this
-// operation." message via handler.mapAgentError.
-//
-// The Python agent API keeps access-check and owner-check as two
-// separate decorators (api/apps/restful_apis/agent_api.py:74-100);
-// we mirror that distinction with ErrUserCanvasNotFound (access) and
-// ErrAgentNotOwner (owner).
+// ErrAgentNotOwner is returned when a caller cannot delete an agent canvas.
+// The handler maps both missing and inaccessible canvases to the same
+// response to avoid revealing resource existence.
 var ErrAgentNotOwner = errors.New("agent not owned by user")
-
-// ErrAgentSessionBusy is returned when a second request attempts to run the
-// same Agent session before the current run reaches a terminal state.
-var ErrAgentSessionBusy = errors.New("agent session is already running")
 
 // ErrAgentStorageError identifies internal Agent service failures such as
 // database connectivity, schema drift, or persistence errors. Synchronous
-// callers map this sentinel to a sanitized 500 response; failures raised after
-// streaming starts are wrapped with canvas.NewInternalRunError so Runner emits
-// the same safe message in its terminal event.
+// callers map this sentinel to a 500 response with the underlying error;
+// failures raised after streaming starts are wrapped with canvas.NewInternalRunError.
 var ErrAgentStorageError = errors.New("agent storage error")
 
 // AgentService agent service
@@ -351,7 +361,7 @@ type AgentService struct {
 	// in-memory; a follow-up phase moves to Redis per plan §4.9.
 	runner *canvas.Runner
 
-	// Phase 4.4 V2 — Redis-backed run infrastructure. nil = in-memory
+	// Phase 4.4 V2 — Kvrocks-backed run infrastructure. nil = in-memory
 	// / no-tracking (test path, current production boot path until
 	// cmd/server_main.go wires them in v3.6.0).
 	//
@@ -366,6 +376,18 @@ type AgentService struct {
 	runTracker     *canvas.RunTracker
 	runMu          sync.Mutex
 	activeSessions map[string]*activeAgentRun
+	// sessionWaiters groups local waiters for a session around a release
+	// channel. It is guarded by runMu; a wake closes the current channel and
+	// installs a fresh one, and the group is dropped when its last waiter leaves.
+	sessionWaiters map[string]*sessionWaitGroup
+}
+
+// sessionWaitGroup tracks the waiters subscribed to a session's release
+// channel. The channel is replaced (not removed) on each broadcast so a woken
+// waiter always picks up a fresh channel on its next iteration.
+type sessionWaitGroup struct {
+	ch    chan struct{}
+	count int
 }
 
 type activeAgentRun struct {
@@ -387,13 +409,59 @@ func (r *activeAgentRun) requestCancel() {
 	}
 }
 
+// acquireSessionWaitLocked subscribes a waiter to sessionID, creating the
+// group when needed. Caller must hold s.runMu.
+func (s *AgentService) acquireSessionWaitLocked(sessionID string) *sessionWaitGroup {
+	if s.sessionWaiters == nil {
+		s.sessionWaiters = make(map[string]*sessionWaitGroup)
+	}
+	g := s.sessionWaiters[sessionID]
+	if g == nil {
+		g = &sessionWaitGroup{ch: make(chan struct{})}
+		s.sessionWaiters[sessionID] = g
+	}
+	g.count++
+	return g
+}
+
+// releaseSessionWaitLocked unsubscribes a waiter and drops the group when the
+// last waiter is gone, so a failed or cancelled wait leaves no stale entry.
+// Caller must hold s.runMu.
+func (s *AgentService) releaseSessionWaitLocked(sessionID string, g *sessionWaitGroup) {
+	g.count--
+	if g.count == 0 && s.sessionWaiters[sessionID] == g {
+		delete(s.sessionWaiters, sessionID)
+	}
+}
+
+// notifySessionReleasedLocked wakes every waiter on sessionID and installs a
+// fresh channel for the next wait cycle. Caller must hold s.runMu.
+func (s *AgentService) notifySessionReleasedLocked(sessionID string) {
+	if g := s.sessionWaiters[sessionID]; g != nil {
+		close(g.ch)
+		g.ch = make(chan struct{})
+	}
+}
+
+// releaseLocalSession drops the local active slot for a finished run and
+// wakes every waiter on that session. It is a no-op when a newer run already
+// owns the slot.
+func (s *AgentService) releaseLocalSession(sessionID string, active *activeAgentRun) {
+	s.runMu.Lock()
+	if s.activeSessions[sessionID] == active {
+		delete(s.activeSessions, sessionID)
+		s.notifySessionReleasedLocked(sessionID)
+	}
+	s.runMu.Unlock()
+}
+
 // NewAgentService create agent service
 func NewAgentService() *AgentService {
 	return NewAgentServiceWithOptions(nil, nil, nil)
 }
 
 // NewAgentServiceWithOptions is the production constructor that
-// injects the Redis-backed run infrastructure. The zero-arg
+// injects the Kvrocks-backed run infrastructure. The zero-arg
 // NewAgentService() remains as a thin wrapper that calls this with
 // all-nil options so existing call sites (cmd/server_main.go,
 // handler tests, agent_test.go) keep compiling.
@@ -421,6 +489,7 @@ func NewAgentServiceWithOptions(
 		compilationTemplateDAO:      dao.NewCompilationTemplateDAO(),
 		runner:                      canvas.NewRunner(),
 		activeSessions:              make(map[string]*activeAgentRun),
+		sessionWaiters:              make(map[string]*sessionWaitGroup),
 		checkpointStore:             cp,
 		stateSerializer:             ser,
 		runTracker:                  rt,
@@ -436,21 +505,22 @@ func (s *AgentService) ListTemplates(ctx context.Context) ([]*entity.CanvasTempl
 
 // AgentItem is one entry in the list response.
 type AgentItem struct {
-	ID             string  `json:"id"`
-	Avatar         *string `json:"avatar,omitempty"`
-	Title          *string `json:"title,omitempty"`
-	Description    *string `json:"description,omitempty"`
-	Permission     string  `json:"permission"`
-	UserID         string  `json:"user_id"`
-	TenantID       string  `json:"tenant_id"`
-	Nickname       string  `json:"nickname"`
-	TenantAvatar   *string `json:"tenant_avatar,omitempty"`
-	Tags           string  `json:"tags"`
-	CanvasType     *string `json:"canvas_type,omitempty"`
-	CanvasCategory string  `json:"canvas_category"`
-	CreateTime     *int64  `json:"create_time,omitempty"`
-	UpdateTime     *int64  `json:"update_time,omitempty"`
-	ReleaseTime    *int64  `json:"release_time,omitempty"`
+	ID                 string  `json:"id"`
+	Avatar             *string `json:"avatar,omitempty"`
+	Title              *string `json:"title,omitempty"`
+	Description        *string `json:"description,omitempty"`
+	Permission         string  `json:"permission"`
+	UserID             string  `json:"user_id"`
+	TenantID           string  `json:"tenant_id"`
+	Nickname           string  `json:"nickname"`
+	TenantAvatar       *string `json:"tenant_avatar,omitempty"`
+	Tags               string  `json:"tags"`
+	CanvasType         *string `json:"canvas_type,omitempty"`
+	CanvasCategory     string  `json:"canvas_category"`
+	OperatorPermission int32   `json:"operator_permission,omitempty"`
+	CreateTime         *int64  `json:"create_time,omitempty"`
+	UpdateTime         *int64  `json:"update_time,omitempty"`
+	ReleaseTime        *int64  `json:"release_time,omitempty"`
 	// Type discriminates agent vs compilation-template-group items in the merged
 	// /agents response. It is set only for merged items (agent => "agent").
 	Type string `json:"type,omitempty"`
@@ -504,35 +574,44 @@ type AgentFiltersResponse struct {
 
 // ListAgentFilters returns the owner/category aggregations backing the
 // agents page filter bar. Mirrors the ?type=filter branch of Python
-// agent_api.list_agents.
-func (s *AgentService) ListAgentFilters(ctx context.Context, userID string) (*AgentFiltersResponse, common.ErrorCode, error) {
-	tenantIDs, err := s.userTenantDAO.GetTenantIDsByUserID(ctx, dao.DB, userID)
-	if err != nil {
-		return nil, common.CodeServerError, fmt.Errorf("failed to get tenant IDs: %w", err)
-	}
-	ownerIDs := make([]string, 0, len(tenantIDs)+1)
-	seen := make(map[string]struct{}, len(tenantIDs)+1)
-	seen[userID] = struct{}{}
-	ownerIDs = append(ownerIDs, userID)
-	for _, id := range tenantIDs {
-		if _, ok := seen[id]; ok {
-			continue
-		}
-		seen[id] = struct{}{}
-		ownerIDs = append(ownerIDs, id)
+// agent_api.list_agents. A non-empty canvasCategory scopes the owner counts
+// to one tab: canvas categories aggregate only that category's canvases,
+// while CompilationTemplateGroupCategory reports the caller's groups in the
+// active tenant.
+func (s *AgentService) ListAgentFilters(ctx context.Context, canvasCategory string) (*AgentFiltersResponse, common.ErrorCode, error) {
+	userID := permission.UserIDFromContext(ctx)
+	if canvasCategory == CompilationTemplateGroupCategory {
+		return s.listCompilationGroupFilters(ctx)
 	}
 
-	owners, err := s.canvasDAO.GetOwnerFilter(ctx, dao.DB, ownerIDs, userID)
+	canvasScope, err := permission.NewDatabaseChecker(dao.DB).QueryScope(ctx, permission.ScopeQuery{
+		Kind:      permission.ResourceKindCanvas,
+		Operation: permission.OperationRead,
+	})
+	if err != nil {
+		return nil, common.CodeServerError, fmt.Errorf("failed to scope accessible canvases: %w", err)
+	}
+	canvasQuery := canvasScope.Apply(dao.DB.Model(&entity.UserCanvas{}))
+	owners, err := s.canvasDAO.GetOwnerFilterByQuery(ctx, canvasQuery, canvasCategory)
 	if err != nil {
 		return nil, common.CodeServerError, fmt.Errorf("failed to aggregate agent owners: %w", err)
 	}
-	categories, err := s.canvasDAO.GetCategoryFilter(ctx, dao.DB, ownerIDs, userID)
+	categories, err := s.canvasDAO.GetCategoryFilterByQuery(ctx, canvasQuery)
 	if err != nil {
 		return nil, common.CodeServerError, fmt.Errorf("failed to aggregate agent categories: %w", err)
 	}
-	groupCount, err := s.compilationTemplateGroupDAO.CountSavedByTenant(ctx, dao.DB, userID)
-	if err != nil {
-		return nil, common.CodeServerError, fmt.Errorf("failed to count compilation template groups: %w", err)
+	// Compilation groups only belong in the unscoped aggregation; a scoped
+	// canvas-category request never includes them.
+	groupCount := int64(0)
+	if canvasCategory == "" {
+		tenantID, tenantErr := requireCurrentTenantID(ctx)
+		if tenantErr != nil {
+			return nil, common.CodeServerError, fmt.Errorf("failed to resolve current tenant: %w", tenantErr)
+		}
+		groupCount, err = s.compilationTemplateGroupDAO.CountSavedByTenantAndUser(ctx, dao.DB, tenantID, userID)
+		if err != nil {
+			return nil, common.CodeServerError, fmt.Errorf("failed to count compilation template groups: %w", err)
+		}
 	}
 
 	ownerFilters := make([]AgentOwnerFilter, 0, len(owners)+1)
@@ -581,6 +660,33 @@ func (s *AgentService) ListAgentFilters(ctx context.Context, userID string) (*Ag
 	return resp, common.CodeSuccess, nil
 }
 
+// listCompilationGroupFilters reports the caller's compilation template groups
+// in the active tenant as the only owner/category option.
+func (s *AgentService) listCompilationGroupFilters(ctx context.Context) (*AgentFiltersResponse, common.ErrorCode, error) {
+	userID := permission.UserIDFromContext(ctx)
+	tenantID, err := requireCurrentTenantID(ctx)
+	if err != nil {
+		return nil, common.CodeServerError, fmt.Errorf("failed to resolve current tenant: %w", err)
+	}
+	groupCount, err := s.compilationTemplateGroupDAO.CountSavedByTenantAndUser(ctx, dao.DB, tenantID, userID)
+	if err != nil {
+		return nil, common.CodeServerError, fmt.Errorf("failed to count compilation template groups: %w", err)
+	}
+
+	resp := &AgentFiltersResponse{Total: groupCount}
+	resp.Filter.Owner = []AgentOwnerFilter{}
+	resp.Filter.CanvasCategory = []AgentCategoryFilter{}
+	if groupCount > 0 {
+		nickname, nerr := s.userDAO.GetNicknameByID(ctx, dao.DB, userID)
+		if nerr != nil {
+			nickname = ""
+		}
+		resp.Filter.Owner = append(resp.Filter.Owner, AgentOwnerFilter{ID: userID, Label: nickname, Count: groupCount})
+		resp.Filter.CanvasCategory = append(resp.Filter.CanvasCategory, AgentCategoryFilter{ID: CompilationTemplateGroupCategory, Count: groupCount})
+	}
+	return resp, common.CodeSuccess, nil
+}
+
 type AgentTagCount struct {
 	Tag   string `json:"tag"`
 	Count int    `json:"count"`
@@ -591,56 +697,38 @@ func toAgentItem(c *dao.UserCanvasListItem) *AgentItem {
 	if c.Nickname != nil {
 		nickname = *c.Nickname
 	}
-	if nickname == "" {
-		nickname = c.TenantID
-	}
 	return &AgentItem{
-		ID:             c.ID,
-		Avatar:         c.Avatar,
-		Title:          c.Title,
-		Description:    c.Description,
-		Permission:     c.Permission,
-		UserID:         c.UserID,
-		TenantID:       c.TenantID,
-		Nickname:       nickname,
-		TenantAvatar:   c.TenantAvatar,
-		CanvasType:     c.CanvasType,
-		CanvasCategory: c.CanvasCategory,
-		Tags:           c.Tags,
-		CreateTime:     c.CreateTime,
-		UpdateTime:     c.UpdateTime,
+		ID:                 c.ID,
+		Avatar:             c.Avatar,
+		Title:              c.Title,
+		Description:        c.Description,
+		Permission:         c.Permission,
+		UserID:             c.UserID,
+		TenantID:           c.TenantID,
+		Nickname:           nickname,
+		TenantAvatar:       c.TenantAvatar,
+		CanvasType:         c.CanvasType,
+		CanvasCategory:     c.CanvasCategory,
+		OperatorPermission: c.OperatorPermission,
+		Tags:               c.Tags,
+		CreateTime:         c.CreateTime,
+		UpdateTime:         c.UpdateTime,
 	}
 }
 
-// ListAgents returns agent canvases visible to userID.
-// Mirrors Python agent_api.list_agents — validates owner_ids against joined tenants,
-// then delegates to the DAO.
-func (s *AgentService) ListAgents(ctx context.Context, userID string, keywords string, page, pageSize int, orderBy string, desc bool, ownerIDs []string, canvasCategory, canvasType string, tags []string) (*ListAgentsResponse, common.ErrorCode, error) {
-	// Build the set of tenant IDs the user is authorized to query.
-	tenantIDs, err := s.userTenantDAO.GetTenantIDsByUserID(ctx, dao.DB, userID)
+// ListAgents returns agent canvases visible to the authenticated caller.
+// Mirrors Python agent_api.list_agents, then delegates to the DAO.
+func (s *AgentService) ListAgents(ctx context.Context, keywords string, page, pageSize int, terms []dao.OrderTerm, ownerIDs []string, canvasCategory, canvasType string, tags []string) (*ListAgentsResponse, common.ErrorCode, error) {
+	userID := permission.UserIDFromContext(ctx)
+	checker := permission.NewDatabaseChecker(dao.DB)
+	canvasScope, err := checker.QueryScope(ctx, permission.ScopeQuery{
+		Kind:      permission.ResourceKindCanvas,
+		Operation: permission.OperationRead,
+	})
 	if err != nil {
-		return nil, common.CodeServerError, fmt.Errorf("failed to get tenant IDs: %w", err)
+		return nil, common.CodeServerError, fmt.Errorf("failed to scope accessible canvases: %w", err)
 	}
-	authorised := make(map[string]struct{}, len(tenantIDs)+1)
-	for _, id := range tenantIDs {
-		authorised[id] = struct{}{}
-	}
-	authorised[userID] = struct{}{}
-
-	var effectiveOwnerIDs []string
-	if len(ownerIDs) > 0 {
-		for _, id := range ownerIDs {
-			if _, ok := authorised[id]; !ok {
-				return nil, common.CodeOperatingError, fmt.Errorf("only authorized owner_ids can be queried")
-			}
-		}
-		effectiveOwnerIDs = ownerIDs
-	} else {
-		effectiveOwnerIDs = make([]string, 0, len(authorised))
-		for id := range authorised {
-			effectiveOwnerIDs = append(effectiveOwnerIDs, id)
-		}
-	}
+	effectiveOwnerIDs := ownerIDs
 
 	// A canvas entry is either an agent (user_canvas) or a compilation template
 	// group. Python splits canvas_category on commas and, when the tenant is the
@@ -657,52 +745,35 @@ func (s *AgentService) ListAgents(ctx context.Context, userID string, keywords s
 	// the caller is an effective owner; otherwise (e.g. owner_ids names another
 	// user) return an empty list (review Major).
 	if len(categories) == 1 && wantsGroups {
-		if !sliceContains(effectiveOwnerIDs, userID) {
+		if len(ownerIDs) > 0 && !sliceContains(effectiveOwnerIDs, userID) {
 			return &ListAgentsResponse{Canvas: []json.RawMessage{}, Total: 0}, common.CodeSuccess, nil
 		}
-		return s.listAgentsGroupsOnly(ctx, userID, keywords, orderBy, desc, page, pageSize)
+		return s.listAgentsGroupsOnly(ctx, keywords, terms, page, pageSize)
 	}
 
-	// Fetch agents. In merge/mixed modes we disable SQL pagination (page=0) and
-	// paginate in Go after interleaving with groups, matching Python.
+	includeGroups := len(ownerIDs) == 0 || sliceContains(effectiveOwnerIDs, userID)
+	mergeGroups := includeGroups && (mergeMode || wantsGroups)
 	listPage, listSize := page, pageSize
-	agentCategoryFilter := canvasCategory
 	if mergeMode || (wantsGroups && len(agentCategories) > 0) {
 		listPage, listSize = 0, 0
-		agentCategoryFilter = strings.Join(agentCategories, ",")
 	}
-	canvases, total, err := s.canvasDAO.ListByTenantIDs(
-		ctx,
-		dao.DB,
-		effectiveOwnerIDs,
-		userID,
-		listPage,
-		listSize,
-		orderBy,
-		desc,
-		keywords,
-		agentCategoryFilter,
-		canvasType,
-		tags,
-	)
+	if mergeGroups {
+		return s.listMergedAgents(ctx, checker, canvasScope, effectiveOwnerIDs, terms, keywords, agentCategories, canvasType, tags, page, pageSize)
+	}
+	canvases, total, err := s.canvasDAO.ListByQueryScope(ctx, dao.DB, canvasScope,
+		effectiveOwnerIDs, listPage, listSize, terms, keywords, agentCategories, canvasType, tags)
 	if err != nil {
 		return nil, common.CodeServerError, fmt.Errorf("failed to list agents: %w", err)
 	}
 
 	agentItems := make([]*AgentItem, len(canvases))
-	for i, c := range canvases {
-		agentItems[i] = toAgentItem(c)
-	}
-	s.attachReleaseTimes(ctx, agentItems)
-
-	// Groups are owner-only (no team sharing) and scoped to the caller, so they
-	// are merged only when the caller's own tenant is an effective owner
-	// (Python include_template_groups).
-	includeGroups := sliceContains(effectiveOwnerIDs, userID)
-	if includeGroups && (mergeMode || wantsGroups) {
-		return s.mergeAgentsAndGroups(ctx, userID, agentItems, keywords, orderBy, desc, page, pageSize)
+	for i, canvas := range canvases {
+		agentItems[i] = toAgentItem(canvas)
 	}
 
+	if err := s.enrichAgentList(ctx, checker, agentItems); err != nil {
+		return nil, common.CodeServerError, err
+	}
 	raw := make([]json.RawMessage, len(agentItems))
 	for i, item := range agentItems {
 		item.Type = AgentItemTypeAgent
@@ -711,80 +782,137 @@ func (s *AgentService) ListAgents(ctx context.Context, userID string, keywords s
 	return &ListAgentsResponse{Canvas: raw, Total: total}, common.CodeSuccess, nil
 }
 
+func (s *AgentService) enrichAgentList(ctx context.Context, checker *permission.Checker, items []*AgentItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	refs := make([]permission.ResourceRef, 0, len(items))
+	for _, item := range items {
+		refs = append(refs, permission.ResourceRef{Kind: permission.ResourceKindCanvas, ID: item.ID})
+	}
+	accesses, err := checker.ResolveAccesses(ctx, refs)
+	if err != nil {
+		return fmt.Errorf("resolve agent permissions: %w", err)
+	}
+	for i, item := range items {
+		access, ok := accesses[refs[i]]
+		if !ok {
+			access, err = checker.ResolveAccess(ctx, refs[i])
+			if err != nil {
+				return fmt.Errorf("resolve agent permissions: %w", err)
+			}
+		}
+		item.OperatorPermission = access.PermissionMask
+	}
+	s.attachReleaseTimes(ctx, items)
+	return nil
+}
+
 // listAgentsGroupsOnly returns only the caller's compilation template groups
 // (Python canvas_category == ["compilation_template_group"] branch).
-func (s *AgentService) listAgentsGroupsOnly(ctx context.Context, userID, keywords, orderBy string, desc bool, page, pageSize int) (*ListAgentsResponse, common.ErrorCode, error) {
-	groups, err := s.compilationTemplateGroupDAO.ListOwnedSaved(ctx, dao.DB, userID, keywords, "", orderBy, desc)
+func (s *AgentService) listAgentsGroupsOnly(ctx context.Context, keywords string, terms []dao.OrderTerm, page, pageSize int) (*ListAgentsResponse, common.ErrorCode, error) {
+	userID := permission.UserIDFromContext(ctx)
+	tenantID, err := requireCurrentTenantID(ctx)
+	if err != nil {
+		return nil, common.CodeServerError, fmt.Errorf("failed to resolve current tenant: %w", err)
+	}
+	groups, total, err := s.compilationTemplateGroupDAO.ListSavedPage(ctx, dao.DB, tenantID, userID, keywords, terms, page, pageSize)
 	if err != nil {
 		return nil, common.CodeServerError, fmt.Errorf("failed to list compilation template groups: %w", err)
 	}
-	total := int64(len(groups))
-	groups = slicePage(groups, page, pageSize)
+	groupItems, err := s.loadGroupListItems(ctx, groups)
+	if err != nil {
+		return nil, common.CodeServerError, fmt.Errorf("failed to load group items: %w", err)
+	}
 	raw := make([]json.RawMessage, 0, len(groups))
-	for _, g := range groups {
-		item, err := s.marshalMergeGroupItem(ctx, userID, g)
-		if err != nil {
-			return nil, common.CodeServerError, fmt.Errorf("failed to build group item: %w", err)
-		}
-		raw = append(raw, item)
+	for _, group := range groups {
+		raw = append(raw, groupItems[group.ID])
 	}
 	return &ListAgentsResponse{Canvas: raw, Total: total}, common.CodeSuccess, nil
 }
 
-// mergeAgentsAndGroups combines agents and the caller's compilation template
-// groups into a single list ordered by update_time, then pages in Go. This
-// mirrors Python's merged /agents response. A stable sort retains the original
-// agent-before-group order when timestamps are equal.
-func (s *AgentService) mergeAgentsAndGroups(ctx context.Context, userID string, agentItems []*AgentItem, keywords, orderBy string, desc bool, page, pageSize int) (*ListAgentsResponse, common.ErrorCode, error) {
-	groups, err := s.compilationTemplateGroupDAO.ListOwnedSaved(ctx, dao.DB, userID, keywords, "", orderBy, desc)
+func (s *AgentService) listMergedAgents(ctx context.Context, checker *permission.Checker, scope permission.QueryScope, ownerIDs []string, terms []dao.OrderTerm, keywords string, categories []string, canvasType string, tags []string, page, pageSize int) (*ListAgentsResponse, common.ErrorCode, error) {
+	userID := permission.UserIDFromContext(ctx)
+	tenantID, err := requireCurrentTenantID(ctx)
 	if err != nil {
-		return nil, common.CodeServerError, fmt.Errorf("failed to list compilation template groups: %w", err)
+		return nil, common.CodeServerError, fmt.Errorf("failed to resolve current tenant: %w", err)
 	}
-	merged := make([]mergeCanvasItem, 0, len(agentItems)+len(groups))
-	for _, item := range agentItems {
+	keys, total, err := s.canvasDAO.ListMergedAgentKeys(ctx, dao.DB, scope, tenantID, userID,
+		ownerIDs, terms, keywords, categories, canvasType, tags, page, pageSize)
+	if err != nil {
+		return nil, common.CodeServerError, fmt.Errorf("failed to page agents and compilation template groups: %w", err)
+	}
+	var canvasIDs, groupIDs []string
+	for _, key := range keys {
+		if key.SourceKind == 0 {
+			canvasIDs = append(canvasIDs, key.ID)
+		} else {
+			groupIDs = append(groupIDs, key.ID)
+		}
+	}
+	canvases, err := s.canvasDAO.LoadListItemsByIDs(ctx, dao.DB, scope, canvasIDs)
+	if err != nil {
+		return nil, common.CodeServerError, fmt.Errorf("failed to load agent page: %w", err)
+	}
+	items := make([]*AgentItem, 0, len(canvases))
+	agentsByID := make(map[string]*AgentItem, len(canvases))
+	for _, canvas := range canvases {
+		item := toAgentItem(canvas)
 		item.Type = AgentItemTypeAgent
-		merged = append(merged, mergeCanvasItem{
-			item: item,
-			time: intValuePtr(item.UpdateTime),
-		})
+		items = append(items, item)
+		agentsByID[item.ID] = item
 	}
-	for _, g := range groups {
-		raw, err := s.marshalMergeGroupItem(ctx, userID, g)
-		if err != nil {
-			return nil, common.CodeServerError, fmt.Errorf("failed to build group item: %w", err)
-		}
-		merged = append(merged, mergeCanvasItem{
-			raw:  raw,
-			time: intValuePtr(g.UpdateTime),
-		})
+	if err := s.enrichAgentList(ctx, checker, items); err != nil {
+		return nil, common.CodeServerError, err
 	}
-	sort.SliceStable(merged, func(i, j int) bool {
-		if desc {
-			return merged[i].time > merged[j].time
-		}
-		return merged[i].time < merged[j].time
-	})
-	total := int64(len(merged))
-	merged = slicePage(merged, page, pageSize)
-	raw := make([]json.RawMessage, 0, len(merged))
-	for _, m := range merged {
-		if m.raw != nil {
-			raw = append(raw, m.raw)
-		} else if m.item != nil {
-			raw = append(raw, marshalAgentItem(m.item))
+	groups, err := s.compilationTemplateGroupDAO.ListSavedByIDs(ctx, dao.DB, tenantID, userID, groupIDs)
+	if err != nil {
+		return nil, common.CodeServerError, fmt.Errorf("failed to load compilation template group page: %w", err)
+	}
+	groupItems, err := s.loadGroupListItems(ctx, groups)
+	if err != nil {
+		return nil, common.CodeServerError, fmt.Errorf("failed to load group items: %w", err)
+	}
+	raw := make([]json.RawMessage, 0, len(keys))
+	for _, key := range keys {
+		if key.SourceKind == 0 {
+			if agent := agentsByID[key.ID]; agent != nil {
+				raw = append(raw, marshalAgentItem(agent))
+			}
+		} else if group := groupItems[key.ID]; group != nil {
+			raw = append(raw, group)
 		}
 	}
 	return &ListAgentsResponse{Canvas: raw, Total: total}, common.CodeSuccess, nil
 }
 
-// marshalMergeGroupItem renders a compilation template group as a merged /agents
-// canvas item: the group shape (ICompilationTemplateGroup) plus the "type" and
-// "title" discriminators the frontend union expects (Python _group_to_dict).
-func (s *AgentService) marshalMergeGroupItem(ctx context.Context, userID string, g *entity.CompilationTemplateGroup) (json.RawMessage, error) {
-	children, err := s.compilationTemplateDAO.ListByGroup(ctx, dao.DB, g.ID)
+func (s *AgentService) loadGroupListItems(ctx context.Context, groups []*entity.CompilationTemplateGroup) (map[string]json.RawMessage, error) {
+	ids := make([]string, 0, len(groups))
+	for _, group := range groups {
+		ids = append(ids, group.ID)
+	}
+	children, err := s.compilationTemplateDAO.ListByGroupIDs(ctx, dao.DB, ids)
 	if err != nil {
 		return nil, err
 	}
+	childrenByGroup := make(map[string][]*entity.CompilationTemplate, len(groups))
+	for _, child := range children {
+		if child.GroupID != nil {
+			childrenByGroup[*child.GroupID] = append(childrenByGroup[*child.GroupID], child)
+		}
+	}
+	items := make(map[string]json.RawMessage, len(groups))
+	for _, group := range groups {
+		item, err := marshalGroupListItem(group, childrenByGroup[group.ID])
+		if err != nil {
+			return nil, err
+		}
+		items[group.ID] = item
+	}
+	return items, nil
+}
+
+func marshalGroupListItem(g *entity.CompilationTemplateGroup, children []*entity.CompilationTemplate) (json.RawMessage, error) {
 	templates := make([]json.RawMessage, 0, len(children))
 	for _, c := range children {
 		templates = append(templates, marshalGroupTemplate(c))
@@ -805,14 +933,6 @@ func (s *AgentService) marshalMergeGroupItem(ctx context.Context, userID string,
 		return nil, err
 	}
 	return b, nil
-}
-
-// mergeCanvasItem is an entry in the merged /agents list. Exactly one of item
-// (an agent) or raw (a marshalled group) is set.
-type mergeCanvasItem struct {
-	item *AgentItem
-	raw  json.RawMessage
-	time int64
 }
 
 // attachReleaseTimes populates ReleaseTime for each agent item from the latest
@@ -898,26 +1018,6 @@ func sliceContains[T comparable](s []T, v T) bool {
 	return false
 }
 
-// slicePage returns a shallow copy of s bounded to the requested page window.
-// A page <= 0 or pageSize <= 0 returns s unchanged (caller did not ask to page).
-// The page bound is checked arithmetically before computing the offset so an
-// unbounded positive page/page_size can never overflow to a negative start and
-// panic (review Critical).
-func slicePage[T any](s []T, page, pageSize int) []T {
-	if page <= 0 || pageSize <= 0 || len(s) == 0 {
-		return s
-	}
-	// page-1 must be <= (len(s)-1)/pageSize, i.e. start must be < len(s).
-	if page-1 > (len(s)-1)/pageSize {
-		return nil
-	}
-	start := (page - 1) * pageSize
-	if pageSize >= len(s)-start {
-		return s[start:]
-	}
-	return s[start : start+pageSize]
-}
-
 // intValuePtr dereferences a *int64 to a plain int64 (0 when nil), used for the
 // group/template create_time & update_time epoch fields in merged items.
 func intValuePtr(p *int64) int64 {
@@ -929,7 +1029,6 @@ func intValuePtr(p *int64) int64 {
 
 // CreateAgentRequest is the input shape for CreateAgent.
 type CreateAgentRequest struct {
-	UserID         string         `json:"user_id"`
 	Title          *string        `json:"title,omitempty"`
 	Description    *string        `json:"description,omitempty"`
 	Permission     string         `json:"permission"`
@@ -943,9 +1042,18 @@ type CreateAgentRequest struct {
 // Returns the standard (T, common.ErrorCode, error) triple so the handler
 // can map validation/duplicate errors to codes 101/102 without
 // introducing a separate error type. Missing DSL or title and a
-// duplicate title under the same owner all surface as specific code
-// values that the Python agent API contract expects.
+// duplicate title under the authenticated owner surface as specific codes.
 func (s *AgentService) CreateAgent(ctx context.Context, req *CreateAgentRequest) (*entity.UserCanvas, common.ErrorCode, error) {
+	userID := strings.TrimSpace(permission.UserIDFromContext(ctx))
+	if userID == "" {
+		code, permissionErr := permissionresponse.Normalize(permission.ErrUnauthenticated)
+		return nil, code, permissionErr
+	}
+	tenantID, err := prepareAgentCreation(ctx)
+	if err != nil {
+		code, normalized := permissionresponse.Normalize(err)
+		return nil, code, normalized
+	}
 	if req == nil {
 		return nil, common.CodeArgumentError, errors.New("create agent: nil request")
 	}
@@ -956,6 +1064,9 @@ func (s *AgentService) CreateAgent(ctx context.Context, req *CreateAgentRequest)
 		return nil, common.CodeArgumentError, errors.New("no title in request")
 	}
 	title := strings.TrimSpace(*req.Title)
+	if err := common.ValidateNameRunes(title, common.NameLimit255); err != nil {
+		return nil, common.CodeArgumentError, fmt.Errorf("create agent: %w", err)
+	}
 	req.Title = &title
 
 	if req.Permission == "" {
@@ -965,18 +1076,29 @@ func (s *AgentService) CreateAgent(ctx context.Context, req *CreateAgentRequest)
 		req.CanvasCategory = "agent_canvas"
 	}
 
-	if existing, err := s.canvasDAO.GetByUserAndTitle(ctx, dao.DB, req.UserID, title, req.CanvasCategory); err != nil {
+	uniqueTitle, err := common.UniqueName(title, common.NameLimit255, func(candidate string) (bool, error) {
+		return s.canvasDAO.TitleExists(ctx, dao.DB, userID, req.CanvasCategory, candidate, "")
+	})
+	if err != nil {
 		return nil, common.CodeServerError, fmt.Errorf("check duplicate title: %w", err)
-	} else if existing != nil {
-		return nil, common.CodeDataError, agentTitleAlreadyExistsError(title)
+	}
+	title = uniqueTitle
+	req.Title = &title
+
+	if err := component.ValidateIntegerParameters(req.DSL); err != nil {
+		return nil, common.CodeArgumentError, fmt.Errorf("create agent: %w", err)
+	}
+	if err := component.ValidateDraftDynamicEntries(req.DSL); err != nil {
+		return nil, common.CodeArgumentError, fmt.Errorf("create agent: %w", err)
 	}
 	// Normalize legacy v1 / Go-v2 payloads to a React-Flow-shaped graph so
 	// the front-end can render the canvas without a migration. Idempotent;
 	// no-op when graph.nodes is already non-empty.
 	req.DSL = dslpkg.NormalizeForCanvas(req.DSL)
 	row := &entity.UserCanvas{
-		ID:             utility.GenerateUUID(),
-		UserID:         req.UserID,
+		ID:             common.GenerateUUID(),
+		UserID:         userID,
+		TenantID:       &tenantID,
 		Title:          req.Title,
 		Description:    req.Description,
 		Permission:     req.Permission,
@@ -984,7 +1106,14 @@ func (s *AgentService) CreateAgent(ctx context.Context, req *CreateAgentRequest)
 		CanvasCategory: req.CanvasCategory,
 		DSL:            req.DSL,
 	}
-	if err := s.canvasDAO.Create(ctx, dao.DB, row); err != nil {
+	if err := dao.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := s.canvasDAO.Create(ctx, tx, row); err != nil {
+			return err
+		}
+		return permission.NewDatabaseChecker(tx).GrantResourceOwner(ctx,
+
+			permission.ResourceRef{Kind: permission.ResourceKindCanvas, ID: row.ID})
+	}); err != nil {
 		if dao.IsDuplicateKeyErr(err) {
 			return nil, common.CodeDataError, agentTitleAlreadyExistsError(title)
 		}
@@ -1030,32 +1159,21 @@ func updatedAgentCanvasCategory(canvasInstance *entity.UserCanvas, updates map[s
 // handler layer can map every "not yours" case to the same 404 envelope
 // — see plan §4.8 IDOR mitigation.
 //
-// DAO-error sanitization (v3.5.2 follow-up): the raw userTenantDAO and
-// canvasDAO errors are wrapped with ErrAgentStorageError so mapAgentError
-// classifies them as CodeServerError (500) with a sanitized message —
-// the original DAO error string (DSN, table name, gorm stack frame)
-// MUST NOT reach the client. Sentinels (ErrUserCanvasNotFound) pass
-// through unchanged so they keep mapping to the 404 envelope.
-//
-// This is the FIRST storage access path RunAgent hits, so leaving the
-// raw errors here would have left a DAO-string leak in the very first
-// hop — the earlier af2ac2eda + 804854a5e commits only sanitized the
-// version-read path, missing the canvas-access path.
-func (s *AgentService) loadCanvasForUser(ctx context.Context, userID, canvasID string) (*entity.UserCanvas, error) {
-	if canvasID == "" {
+// DAO errors wrap ErrAgentStorageError so mapAgentError classifies them as
+// CodeServerError (500) while retaining the cause. Missing resources keep
+// mapping to the same permission response.
+func (s *AgentService) loadCanvasForUser(ctx context.Context, canvasID string, operation permission.Operation) (*entity.UserCanvas, error) {
+	userID := permission.UserIDFromContext(ctx)
+	if canvasID == "" || userID == "" {
 		return nil, dao.ErrUserCanvasNotFound
 	}
-	if userID == "" {
-		return nil, dao.ErrUserCanvasNotFound
-	}
-	tenants, err := s.userTenantDAO.GetTenantIDsByUserID(ctx, dao.DB, userID)
-	if err != nil {
-		if errors.Is(err, dao.ErrUserCanvasNotFound) {
-			return nil, err
+	if err := permission.NewDatabaseChecker(dao.DB).CheckResource(ctx, permission.ResourceRef{Kind: permission.ResourceKindCanvas, ID: canvasID}, operation); err != nil {
+		if errors.Is(err, permission.ErrResourceNotFound) || errors.Is(err, permission.ErrPermissionDenied) {
+			return nil, dao.ErrUserCanvasNotFound
 		}
-		return nil, fmt.Errorf("tenants for user %s: %w: %w", userID, err, ErrAgentStorageError)
+		return nil, fmt.Errorf("check canvas %q permission for user %s: %w: %w", canvasID, userID, err, ErrAgentStorageError)
 	}
-	row, err := s.canvasDAO.GetByIDForUser(ctx, dao.DB, canvasID, userID, tenants)
+	row, err := s.canvasDAO.GetByID(ctx, dao.DB, canvasID)
 	if err != nil {
 		if errors.Is(err, dao.ErrUserCanvasNotFound) {
 			return nil, err
@@ -1068,8 +1186,20 @@ func (s *AgentService) loadCanvasForUser(ctx context.Context, userID, canvasID s
 // GetAgent returns a single canvas visible to the requesting user.
 // Returns dao.ErrUserCanvasNotFound (not 403) when the canvas is missing
 // or belongs to another user.
-func (s *AgentService) GetAgent(ctx context.Context, userID, canvasID string) (*entity.UserCanvas, error) {
-	return s.loadCanvasForUser(ctx, userID, canvasID)
+func (s *AgentService) GetAgent(ctx context.Context, canvasID string) (*entity.UserCanvas, error) {
+	canvasInstance, err := s.loadCanvasForUser(ctx, canvasID, permission.OperationRead)
+	if err != nil {
+		return nil, err
+	}
+	access, err := permission.NewDatabaseChecker(dao.DB).ResolveAccess(ctx, permission.ResourceRef{
+		Kind: permission.ResourceKindCanvas,
+		ID:   canvasID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	canvasInstance.OperatorPermission = access.PermissionMask
+	return canvasInstance, nil
 }
 
 // GetLastPublishTime returns the update_time of the most recently updated
@@ -1089,33 +1219,59 @@ func (s *AgentService) GetLastPublishTime(ctx context.Context, canvasID string) 
 // UpdateAgent applies a draft patch to user_canvas. Settings updates may omit
 // dsl; in that case the existing draft DSL must be preserved.
 //
-// Permission is an owner-only setting: team members who have access to the
-// canvas can still update title/avatar/description, but any permission value
-// they send is ignored so they cannot make a team agent private (or vice
-// versa). The owner can change permission together with title/avatar in one
-// request.
-func (s *AgentService) UpdateAgent(ctx context.Context, userID, canvasID string, patch map[string]interface{}) error {
-	canvasInstance, err := s.loadCanvasForUser(ctx, userID, canvasID)
+// Shared users may edit canvas content, but only the owner may change its
+// visibility.
+func (s *AgentService) UpdateAgent(ctx context.Context, canvasID string, patch map[string]interface{}) error {
+	userID := permission.UserIDFromContext(ctx)
+	canvasInstance, err := s.loadCanvasForUser(ctx, canvasID, permission.OperationUpdate)
 	if err != nil {
 		return err
 	}
+	if agentSettingsChanged(canvasInstance, patch) {
+		if err := permission.NewDatabaseChecker(dao.DB).CheckResource(ctx, permission.ResourceRef{
+			Kind: permission.ResourceKindCanvas,
+			ID:   canvasID,
+		}, permission.OperationDelete); err != nil {
+			if errors.Is(err, permission.ErrPermissionDenied) || errors.Is(err, permission.ErrResourceNotFound) {
+				return dao.ErrUserCanvasNotFound
+			}
+			return fmt.Errorf("check agent settings permission: %w", err)
+		}
+	}
 	ownerUserID := canvasInstance.UserID
 
-	if v, ok := patch["permission"]; ok && ownerUserID != userID {
-		requested := strings.ToLower(strings.TrimSpace(fmt.Sprint(v)))
-		current := strings.ToLower(strings.TrimSpace(canvasInstance.Permission))
-		if requested != current {
-			return fmt.Errorf("user %s has no permission to edit permission", userID)
+	if v, ok := patch["permission"]; ok {
+		shareErr := permission.NewDatabaseChecker(dao.DB).CheckResource(ctx, permission.ResourceRef{Kind: permission.ResourceKindCanvas, ID: canvasID}, permission.OperationShare)
+		if shareErr != nil {
+			if !errors.Is(shareErr, permission.ErrPermissionDenied) {
+				return fmt.Errorf("check agent sharing permission: %w", shareErr)
+			}
+			requested := strings.ToLower(strings.TrimSpace(fmt.Sprint(v)))
+			current := strings.ToLower(strings.TrimSpace(canvasInstance.Permission))
+			if requested != current {
+				return fmt.Errorf("user %s has no permission to edit permission", userID)
+			}
+			delete(patch, "permission")
 		}
-		delete(patch, "permission")
 	}
 
 	updates := map[string]interface{}{}
 	for _, key := range []string{"title", "avatar", "description", "permission", "canvas_type", "canvas_category"} {
 		if value, ok := patch[key]; ok && value != nil {
 			if key == "title" {
-				if title, ok := value.(string); ok {
-					value = strings.TrimSpace(title)
+				title, ok := value.(string)
+				if !ok {
+					return fmt.Errorf("update agent %s: title must be a string", canvasID)
+				}
+				title = strings.TrimSpace(title)
+				if err := common.ValidateNameRunes(title, common.NameLimit255); err != nil {
+					return fmt.Errorf("update agent %s: %w", canvasID, err)
+				}
+				value = title
+			}
+			if key == "permission" {
+				if permissionValue, ok := value.(string); ok {
+					value = strings.ToLower(strings.TrimSpace(permissionValue))
 				}
 			}
 			updates[key] = value
@@ -1138,11 +1294,59 @@ func (s *AgentService) UpdateAgent(ctx context.Context, userID, canvasID string,
 		}
 	}
 	updates["release"] = release
+
+	// Autosave signal (design §5.1): the front-end sends autosave:true on its
+	// debounced auto-save. An auto-save refreshes ONLY the live draft
+	// (user_canvas.dsl) and must NOT create a new version. A manual Save (no
+	// autosave flag, or autosave:false) must both update the draft and INSERT a
+	// new version row. v5.2 removes the same-DSL in-place refresh dedup, so
+	// every manual Save produces a version even when the DSL is unchanged.
+	autosave := false
+	if value, ok := patch["autosave"]; ok && value != nil {
+		switch v := value.(type) {
+		case bool:
+			autosave = v
+		case string:
+			autosave = v != "" && v != "false"
+		case float64:
+			autosave = v != 0
+		}
+	}
+
+	// Optional alias carried on a manual Save (design §4.4 carry-on path).
+	var aliasPtr *string
+	if value, ok := patch["alias"]; ok && value != nil {
+		alias, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("update agent %s: alias must be a string", canvasID)
+		}
+		alias = strings.TrimSpace(alias)
+		if err := common.ValidateAliasRunes(alias, common.NameLimit255); err != nil {
+			return fmt.Errorf("update agent %s: %w", canvasID, err)
+		}
+		if alias != "" {
+			aliasPtr = &alias
+		}
+	}
+	// ApplyVersion restore path: restoring a version refreshes only the live
+	// draft and must not write user_canvas_version at all. The restored DSL
+	// already exists as a historical row, so a new row would be a pure
+	// duplicate counting against the per-canvas version cap. The "apply" flag
+	// signals this so the version save below is skipped entirely.
+	applyVersion := false
+	if value, ok := patch["apply"]; ok && value != nil {
+		applyVersion = true
+	}
 	if title, ok := updatedAgentTitle(canvasInstance, updates); ok {
 		canvasCategory := updatedAgentCanvasCategory(canvasInstance, updates)
-		if existing, err := s.canvasDAO.GetByUserAndTitle(ctx, dao.DB, ownerUserID, title, canvasCategory); err != nil {
+		// Exclude the canvas being updated so keeping or only re-casing its
+		// title does not collide with itself, while a move to a category that
+		// already holds the title is still rejected.
+		exists, err := s.canvasDAO.TitleExists(ctx, dao.DB, ownerUserID, canvasCategory, title, canvasID)
+		if err != nil {
 			return fmt.Errorf("check duplicate title: %w", err)
-		} else if existing != nil && existing.ID != canvasID {
+		}
+		if exists {
 			return agentTitleAlreadyExistsError(title)
 		}
 	}
@@ -1155,12 +1359,24 @@ func (s *AgentService) UpdateAgent(ctx context.Context, userID, canvasID string,
 				return fmt.Errorf("update agent %s: dsl must be an object", canvasID)
 			}
 		}
+		if err := component.ValidateIntegerParameters(dslMap); err != nil {
+			return fmt.Errorf("update agent %s: %w", canvasID, err)
+		}
+		validateEntries := component.ValidateDraftDynamicEntries
+		if release {
+			validateEntries = component.ValidateDynamicEntries
+		}
+		if err := validateEntries(dslMap); err != nil {
+			return fmt.Errorf("update agent %s: %w", canvasID, err)
+		}
+		if err := validateAgentChatModelReferences(ctx, canvasInstance.EffectiveTenantID(), dslMap, !release); err != nil {
+			return err
+		}
 		updates["dsl"] = entity.JSONMap(dslpkg.NormalizeForCanvas(dslMap))
 	}
 
-	// Build the version options up front (it only reads the user nickname)
-	// so the canvas row update and the version save can share one
-	// transaction below.
+	// Build the version options up front so the canvas row update and the
+	// version save can share one transaction below.
 	var versionOpts *dao.SaveOrReplaceLatestVersionOptions
 	if dslValue, ok := updates["dsl"]; ok {
 		dsl, ok := dslValue.(entity.JSONMap)
@@ -1173,8 +1389,15 @@ func (s *AgentService) UpdateAgent(ctx context.Context, userID, canvasID string,
 		} else if canvasInstance.Title != nil {
 			title = *canvasInstance.Title
 		}
-		opts := s.saveOrReplaceVersionOptions(ctx, userID, canvasID, dsl, title, nil, release)
-		versionOpts = &opts
+		opts := s.saveOrReplaceVersionOptions(canvasID, dsl, title, nil, aliasPtr, release)
+		// Manual Save (autosave != true) always mints a new version row, even
+		// when the DSL is identical to the previous one (design §5.1). Auto-save
+		// never mints a version, and neither does an ApplyVersion restore; both
+		// leave versionOpts nil so only the live draft is refreshed below.
+		opts.ForceNew = true
+		if !autosave && !applyVersion {
+			versionOpts = &opts
+		}
 	}
 
 	// The canvas release/DSL update and the version save must commit
@@ -1204,10 +1427,33 @@ func (s *AgentService) UpdateAgent(ctx context.Context, userID, canvasID string,
 	return nil
 }
 
+func agentSettingsChanged(canvas *entity.UserCanvas, patch map[string]interface{}) bool {
+	for key, current := range map[string]*string{
+		"title":       canvas.Title,
+		"avatar":      canvas.Avatar,
+		"description": canvas.Description,
+	} {
+		value, ok := patch[key]
+		if !ok || value == nil {
+			continue
+		}
+		requested, ok := value.(string)
+		if !ok {
+			return true
+		}
+		if key == "title" {
+			requested = strings.TrimSpace(requested)
+		}
+		if current == nil || *current != requested {
+			return true
+		}
+	}
+	return false
+}
+
 // ResetAgent clears the per-run state of a canvas (history, retrieval,
-// memory, path) and zeroes every "sys.*" / "env.*" global, mirroring
-// the Python handler at api/apps/restful_apis/agent_api.py:992. The
-// reset transform is a pure DSL mutation; the persisted row in
+// memory, path) and zeroes every "sys.*" / "env.*" global. The reset
+// transform is a pure DSL mutation; the persisted row in
 // user_canvas.dsl is rewritten in place and the freshly reset DSL is
 // returned so the caller can render it back to the client without an
 // extra GET.
@@ -1221,8 +1467,8 @@ func (s *AgentService) UpdateAgent(ctx context.Context, userID, canvasID string,
 // canvas that the user has no access to, surfaces as
 // dao.ErrUserCanvasNotFound so mapAgentError emits the same 404 the
 // Python handler does for "canvas not found."
-func (s *AgentService) ResetAgent(ctx context.Context, userID, canvasID string) (entity.JSONMap, error) {
-	row, err := s.loadCanvasForUser(ctx, userID, canvasID)
+func (s *AgentService) ResetAgent(ctx context.Context, canvasID string) (entity.JSONMap, error) {
+	row, err := s.loadCanvasForUser(ctx, canvasID, permission.OperationUpdate)
 	if err != nil {
 		return nil, err
 	}
@@ -1239,33 +1485,22 @@ func (s *AgentService) ResetAgent(ctx context.Context, userID, canvasID string) 
 	return row.DSL, nil
 }
 
-// DeleteAgent removes the canvas and cascades to its user_canvas_version
+// DeleteAgent removes a canvas and cascades to its user_canvas_version
 // rows in a single transaction so a mid-flight failure cannot leave
-// orphan version rows (Phase 5 §2.9; review follow-up M2).
-//
-// Owner-only by design (mirrors _require_canvas_owner_sync in the Python
-// agent API). Both "canvas does not exist" and "canvas is owned by
-// someone else" surface as ErrAgentNotOwner so the handler emits the
-// single "Only the owner..." 103 message — same envelope as the Python
-// decorator (api/apps/restful_apis/agent_api.py:94-100), which uses
-// UserCanvasService.query(user_id=..., id=...) and conflates those two
-// cases into one OPERATING_ERROR response.
-func (s *AgentService) DeleteAgent(ctx context.Context, userID, canvasID string) error {
-	row, err := s.canvasDAO.GetByID(ctx, dao.DB, canvasID)
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+// orphan version rows. Canvas delete access is decided by the permission
+// policy, including its sharing rules.
+func (s *AgentService) DeleteAgent(ctx context.Context, canvasID string) error {
+	if err := checkAgentDeleteAccess(ctx, canvasID); err != nil {
+		if errors.Is(err, permission.ErrResourceNotFound) || errors.Is(err, permission.ErrPermissionDenied) {
 			return ErrAgentNotOwner
 		}
-		return fmt.Errorf("load agent %s: %w", canvasID, err)
-	}
-	if row.UserID != userID {
-		return ErrAgentNotOwner
+		return fmt.Errorf("check agent deletion permission: %w", err)
 	}
 	return dao.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if _, err = s.versionDAO.DeleteByCanvasIDTx(ctx, tx, canvasID); err != nil {
+		if _, err := s.versionDAO.DeleteByCanvasIDTx(ctx, tx, canvasID); err != nil {
 			return fmt.Errorf("delete agent: cascade versions: %w", err)
 		}
-		if err = s.canvasDAO.DeleteTx(ctx, tx, canvasID); err != nil {
+		if err := s.canvasDAO.DeleteTx(ctx, tx, canvasID); err != nil {
 			return fmt.Errorf("delete agent %s: %w", canvasID, err)
 		}
 		return nil
@@ -1276,30 +1511,56 @@ func (s *AgentService) DeleteAgent(ctx context.Context, userID, canvasID string)
 type PublishAgentRequest struct {
 	Title       *string        `json:"title,omitempty"`
 	Description *string        `json:"description,omitempty"`
+	Alias       *string        `json:"alias,omitempty"`
 	DSL         entity.JSONMap `json:"dsl,omitempty"`
 }
 
-func (s *AgentService) PublishAgent(ctx context.Context, userID, canvasID string, req *PublishAgentRequest) (*entity.UserCanvasVersion, error) {
-	canvasInstance, err := s.loadCanvasForUser(ctx, userID, canvasID)
+func (s *AgentService) PublishAgent(ctx context.Context, canvasID string, req *PublishAgentRequest) (*entity.UserCanvasVersion, error) {
+	canvasInstance, err := s.loadCanvasForUser(ctx, canvasID, permission.OperationUpdate)
 	if err != nil {
 		return nil, err
 	}
 	dsl := canvasInstance.DSL
 	title := canvasInstance.Title
 	description := canvasInstance.Description
+	var alias *string
 	if req != nil {
 		if req.DSL != nil {
+			if err := component.ValidateIntegerParameters(req.DSL); err != nil {
+				return nil, fmt.Errorf("publish agent %s: %w", canvasID, err)
+			}
 			dsl = dslpkg.NormalizeForCanvas(req.DSL)
 		}
 		if req.Title != nil {
 			trimmed := strings.TrimSpace(*req.Title)
+			if err := common.ValidateNameRunes(trimmed, common.NameLimit255); err != nil {
+				return nil, fmt.Errorf("publish agent %s: %w", canvasID, err)
+			}
 			title = &trimmed
 		}
 		if req.Description != nil {
 			description = req.Description
 		}
+		if req.Alias != nil {
+			aliasValue := strings.TrimSpace(*req.Alias)
+			if err := common.ValidateAliasRunes(aliasValue, common.NameLimit255); err != nil {
+				return nil, fmt.Errorf("publish agent %s: %w", canvasID, err)
+			}
+			alias = &aliasValue
+		}
+	}
+	if title != nil {
+		if err := common.ValidateNameRunes(*title, common.NameLimit255); err != nil {
+			return nil, fmt.Errorf("publish agent %s: %w", canvasID, err)
+		}
 	}
 
+	if err := validateAgentChatModels(ctx, canvasInstance.EffectiveTenantID(), dsl); err != nil {
+		return nil, err
+	}
+	if err := component.ValidateDynamicEntries(dsl); err != nil {
+		return nil, fmt.Errorf("publish agent %s: %w", canvasID, err)
+	}
 	canvasInstance.DSL = dsl
 	canvasInstance.Title = title
 	canvasInstance.Description = description
@@ -1308,7 +1569,7 @@ func (s *AgentService) PublishAgent(ctx context.Context, userID, canvasID string
 	if title != nil {
 		titleStr = *title
 	}
-	opts := s.saveOrReplaceVersionOptions(ctx, userID, canvasID, dsl, titleStr, description, true)
+	opts := s.saveOrReplaceVersionOptions(canvasID, dsl, titleStr, description, alias, true)
 	var row *entity.UserCanvasVersion
 	if err = dao.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err = s.canvasDAO.UpdateTx(ctx, tx, canvasInstance); err != nil {
@@ -1326,20 +1587,16 @@ func (s *AgentService) PublishAgent(ctx context.Context, userID, canvasID string
 	return row, nil
 }
 
-func (s *AgentService) saveOrReplaceVersionOptions(ctx context.Context, userID, canvasID string, dsl entity.JSONMap, title string, description *string, release bool) dao.SaveOrReplaceLatestVersionOptions {
-	nickname, err := s.userDAO.GetNicknameByID(ctx, dao.DB, userID)
-	if err != nil || strings.TrimSpace(nickname) == "" {
-		nickname = userID
-	}
-	versionTitle := buildVersionTitle(nickname, title, time.Now())
+func (s *AgentService) saveOrReplaceVersionOptions(canvasID string, dsl entity.JSONMap, title string, description *string, alias *string, release bool) dao.SaveOrReplaceLatestVersionOptions {
+	versionTitle := buildVersionTitle(title, time.Now())
 	return dao.SaveOrReplaceLatestVersionOptions{
-		NewID:           utility.GenerateUUID(),
-		UserCanvasID:    canvasID,
-		Title:           &versionTitle,
-		Description:     description,
-		DSL:             dsl,
-		Release:         release,
-		KeepUnpublished: 20,
+		NewID:        common.GenerateUUID(),
+		UserCanvasID: canvasID,
+		Title:        &versionTitle,
+		Description:  description,
+		Alias:        alias,
+		DSL:          dsl,
+		Release:      release,
 		SameDSL: func(latestDSL entity.JSONMap) bool {
 			return reflect.DeepEqual(
 				entity.JSONMap(dslpkg.NormalizeForCanvas(latestDSL)),
@@ -1349,24 +1606,23 @@ func (s *AgentService) saveOrReplaceVersionOptions(ctx context.Context, userID, 
 	}
 }
 
-func buildVersionTitle(userNickname, agentTitle string, ts time.Time) string {
-	tenant := strings.TrimSpace(userNickname)
-	if tenant == "" {
-		tenant = "tenant"
-	}
+func buildVersionTitle(agentTitle string, ts time.Time) string {
 	title := strings.TrimSpace(agentTitle)
 	if title == "" {
 		title = "agent"
 	}
-	return fmt.Sprintf("%s_%s_%s", tenant, title, ts.Format("2006-01-02 15:04:05"))
+	// user_canvas_version.title is VARCHAR(255); reserve room for the timestamp
+	// suffix so a maximum-length canvas title cannot overflow the version row.
+	title = utility.TruncateRunes(title, common.VersionBaseTitleLimit)
+	return fmt.Sprintf("%s_%s", title, ts.Format(common.VersionTitleTimeLayout))
 }
 
 // ListVersions returns every version for a canvas the user can see,
 // newest first. The parent-canvas access check is enforced before the
 // version list is loaded so unauthorized users cannot enumerate version
 // ids of canvases they cannot read.
-func (s *AgentService) ListVersions(ctx context.Context, userID, canvasID string) ([]*entity.UserCanvasVersion, error) {
-	if _, err := s.loadCanvasForUser(ctx, userID, canvasID); err != nil {
+func (s *AgentService) ListVersions(ctx context.Context, canvasID string) ([]*entity.UserCanvasVersion, error) {
+	if _, err := s.loadCanvasForUser(ctx, canvasID, permission.OperationRead); err != nil {
 		return nil, err
 	}
 	return s.versionDAO.ListByCanvasID(ctx, dao.DB, canvasID)
@@ -1377,11 +1633,11 @@ func (s *AgentService) ListVersions(ctx context.Context, userID, canvasID string
 // exist or belongs to a different canvas, and
 // dao.ErrUserCanvasNotFound when the parent canvas is not visible to
 // the requesting user.
-func (s *AgentService) GetVersion(ctx context.Context, userID, canvasID, versionID string) (*entity.UserCanvasVersion, error) {
+func (s *AgentService) GetVersion(ctx context.Context, canvasID, versionID string) (*entity.UserCanvasVersion, error) {
 	if versionID == "" {
 		return nil, dao.ErrUserCanvasVersionNotFound
 	}
-	if _, err := s.loadCanvasForUser(ctx, userID, canvasID); err != nil {
+	if _, err := s.loadCanvasForUser(ctx, canvasID, permission.OperationRead); err != nil {
 		return nil, err
 	}
 	row, err := s.versionDAO.GetByID(ctx, dao.DB, versionID)
@@ -1398,11 +1654,12 @@ func (s *AgentService) GetVersion(ctx context.Context, userID, canvasID, version
 // Returns dao.ErrUserCanvasVersionNotFound when the row does not exist
 // (or belongs to a different canvas) and dao.ErrUserCanvasNotFound when
 // the parent canvas is not visible to the requesting user.
-func (s *AgentService) DeleteVersion(ctx context.Context, userID, canvasID, versionID string) error {
+func (s *AgentService) DeleteVersion(ctx context.Context, canvasID, versionID string) error {
 	if versionID == "" {
 		return dao.ErrUserCanvasVersionNotFound
 	}
-	if _, err := s.loadCanvasForUser(ctx, userID, canvasID); err != nil {
+	canvas, err := s.loadCanvasForUser(ctx, canvasID, permission.OperationDelete)
+	if err != nil {
 		return err
 	}
 	row, err := s.versionDAO.GetByID(ctx, dao.DB, versionID)
@@ -1412,9 +1669,108 @@ func (s *AgentService) DeleteVersion(ctx context.Context, userID, canvasID, vers
 	if row.UserCanvasID != canvasID {
 		return dao.ErrUserCanvasVersionNotFound
 	}
+	// Design B4 / A4: deleting a version is allowed even when bindings
+	// reference it (the B2.1 dialog already confirmed). Referencing bindings
+	// simply fall into the Missing state (design section 6.2). For dataflow
+	// canvases we scan references so the operator gets a warning about the
+	// affected bindings (design section 12 A4, scan scoped to dataflow only).
+	if canvas.CanvasCategory == "dataflow_canvas" {
+		if refs, rerr := s.versionDAO.CountPipelineVersionReferences(ctx, dao.DB, versionID); rerr == nil && refs > 0 {
+			common.Warn("delete canvas version still referenced by active bindings; referers will enter Missing state",
+				zap.String("canvas_id", canvasID),
+				zap.String("version_id", versionID),
+				zap.Int64("reference_count", refs))
+		}
+	}
 	return dao.DB.Transaction(func(tx *gorm.DB) error {
 		return s.versionDAO.DeleteTx(ctx, tx, versionID)
 	})
+}
+
+// UpdateVersion patches mutable metadata (alias/title/description) of a single
+// version of a canvas the user can update. It never changes the DSL and never
+// creates a new version (design G2/§4.4). Returns
+// dao.ErrUserCanvasVersionNotFound when the row does not exist or belongs to a
+// different canvas, and dao.ErrUserCanvasNotFound when the parent canvas is not
+// updatable by the requesting user.
+func (s *AgentService) UpdateVersion(ctx context.Context, canvasID, versionID string, patch dao.UserCanvasVersionPatch) error {
+	if versionID == "" {
+		return dao.ErrUserCanvasVersionNotFound
+	}
+	if _, err := s.loadCanvasForUser(ctx, canvasID, permission.OperationUpdate); err != nil {
+		return err
+	}
+	row, err := s.versionDAO.GetByID(ctx, dao.DB, versionID)
+	if err != nil {
+		return err
+	}
+	if row.UserCanvasID != canvasID {
+		return dao.ErrUserCanvasVersionNotFound
+	}
+	if patch.Alias != nil {
+		alias := strings.TrimSpace(*patch.Alias)
+		if err := common.ValidateAliasRunes(alias, common.NameLimit255); err != nil {
+			return err
+		}
+		patch.Alias = &alias
+	}
+	if patch.Title != nil {
+		title := strings.TrimSpace(*patch.Title)
+		if err := common.ValidateNameRunes(title, common.NameLimit255); err != nil {
+			return err
+		}
+		patch.Title = &title
+	}
+	return dao.DB.Transaction(func(tx *gorm.DB) error {
+		return s.versionDAO.UpdateTx(ctx, tx, versionID, patch)
+	})
+}
+
+// ApplyVersion restores a saved version's DSL as the live draft, preserving
+// the agent's metadata and version history. It never writes
+// user_canvas_version: the restored DSL already exists as a historical row,
+// so a new one would be a pure duplicate counting against the per-canvas
+// version cap.
+func (s *AgentService) ApplyVersion(ctx context.Context, canvasID, versionID string) error {
+	version, err := s.GetVersion(ctx, canvasID, versionID)
+	if err != nil {
+		if errors.Is(err, dao.ErrUserCanvasNotFound) || errors.Is(err, dao.ErrUserCanvasVersionNotFound) {
+			return err
+		}
+		return fmt.Errorf("load agent version: %w: %w", err, ErrAgentStorageError)
+	}
+	if version.DSL == nil {
+		return errors.New("agent version has no DSL to apply")
+	}
+	// The "apply" flag tells UpdateAgent to skip the version write and refresh
+	// only the live draft.
+	return s.UpdateAgent(ctx, canvasID, map[string]interface{}{"dsl": version.DSL, "apply": true})
+}
+
+// IsIngestionCanvas also checks component ownership because canvas categories are caller supplied.
+func IsIngestionCanvas(cv *entity.UserCanvas) bool {
+	if cv == nil {
+		return false
+	}
+	return cv.CanvasCategory == "dataflow_canvas" || hasIngestionComponents(cv.DSL)
+}
+
+func hasIngestionComponents(dsl map[string]any) bool {
+	components, _ := dslpkg.NormalizeForRun(dsl)["components"].(map[string]any)
+	for _, raw := range components {
+		node, _ := raw.(map[string]any)
+		name := ""
+		if obj, ok := node["obj"].(map[string]any); ok {
+			name, _ = obj["component_name"].(string)
+		}
+		if name == "" {
+			name, _ = node["name"].(string)
+		}
+		if _, category, _, ok := runtime.DefaultRegistry.Lookup(name); ok && category == runtime.CategoryIngestion {
+			return true
+		}
+	}
+	return false
 }
 
 // RunAgent starts a run for the given canvas and returns a channel of
@@ -1427,24 +1783,73 @@ func (s *AgentService) DeleteVersion(ctx context.Context, userID, canvasID, vers
 // __resume_data__) into root so the RunFunc can call
 // compose.ResumeWithData(ctx, id, data) before invoking the workflow.
 //
-// sessionID is required for the multi-turn cycle: the handler generates
-// one (UUID) on the first call and reuses it on follow-up posts. version
-// selects the published UserCanvasVersion row; "" uses the latest version.
+// The handler reuses the session ID. Sessions without a version use the current draft.
 //
 // The per-run RunFunc is built by buildRunFunc — see its doc comment
 // for the full production chain (real Compile/Invoke, resume path,
 // error-layering contract).
-func (s *AgentService) RunAgent(ctx context.Context, userID, canvasID, sessionID, version string, userInput any, files []map[string]interface{}) (<-chan canvas.RunEvent, error) {
-	canvasRow, err := s.loadCanvasForUser(ctx, userID, canvasID)
+func (s *AgentService) RunAgent(ctx context.Context, canvasID, sessionID, version string, userInput any, files []map[string]interface{}) (events <-chan canvas.RunEvent, runErr error) {
+	userID := permission.UserIDFromContext(ctx)
+	receivedAt := float64(time.Now().UnixNano()) / 1e9
+	canvasRow, err := s.loadCanvasForUser(ctx, canvasID, permission.OperationRun)
 	if err != nil {
 		return nil, err
 	}
+	if canvasRow.CanvasCategory == "dataflow_canvas" {
+		return nil, fmt.Errorf("ingestion pipelines require canvas preview: %w", license.ErrFeatureDisabled)
+	}
+
+	agentTenantID := canvasRow.EffectiveTenantID()
+	defer func() {
+		if runErr == nil && events != nil {
+			events = logAgentCompletion(permission.WithTenantID(ctx, agentTenantID), canvasID, sessionID, userInput, events)
+		}
+	}()
 	newSession := sessionID == ""
 	if sessionID == "" {
-		sessionID = utility.GenerateToken()
+		sessionID = common.GenerateToken()
+	}
+	trustedFirstTouch := AgentSessionIDFromContext(ctx) == sessionID
+	if !newSession && s.api4ConversationDAO != nil && dao.DB != nil {
+		existingSession, err := s.api4ConversationDAO.GetMetadataBySessionID(ctx, dao.DB, sessionID, canvasID)
+		if err != nil {
+			return nil, fmt.Errorf("RunAgent: load session %q: %w: %w", sessionID, err, ErrAgentStorageError)
+		}
+		if existingSession == nil {
+			if !trustedFirstTouch {
+				return nil, fmt.Errorf("RunAgent: session %q not found: %w", sessionID, dao.ErrUserCanvasNotFound)
+			}
+		} else if err := checkAgentSessionRunPermission(ctx, existingSession); err != nil {
+			return nil, fmt.Errorf("RunAgent: session %q not found: %w", sessionID, err)
+		}
+	}
+	messageID := common.GenerateToken()
+	questionSaved := false
+	persistQuestion := func() error {
+		if questionSaved || s.api4ConversationDAO == nil || dao.DB == nil {
+			return nil
+		}
+		session, err := s.api4ConversationDAO.GetMetadataBySessionID(ctx, dao.DB, sessionID, canvasID)
+		if err != nil {
+			return fmt.Errorf("RunAgent: load session: %w: %w", err, ErrAgentStorageError)
+		}
+		if session == nil {
+			return nil
+		}
+		if err := checkAgentSessionRunPermission(ctx, session); err != nil {
+			return fmt.Errorf("RunAgent: session %q not found: %w", sessionID, err)
+		}
+		if err := s.persistAgentRunQuestion(ctx, canvasID, sessionID, messageID, userInput, receivedAt); err != nil {
+			return fmt.Errorf("RunAgent: persist question: %w: %w", err, ErrAgentStorageError)
+		}
+		questionSaved = true
+		return nil
+	}
+	if err := persistQuestion(); err != nil {
+		return nil, err
 	}
 	runID := runIDFor(canvasID, map[string]any{"session_id": sessionID})
-	lockToken := utility.GenerateToken()
+	lockToken := common.GenerateToken()
 	runCtx, cancelRun := context.WithCancel(ctx)
 	// Keep workflow cancellation separate from event-consumer cancellation.
 	// An explicit session cancellation should still reach an attached client,
@@ -1457,52 +1862,89 @@ func (s *AgentService) RunAgent(ctx context.Context, userID, canvasID, sessionID
 		leaseToken: lockToken,
 		cancelRun:  cancelRun,
 	}
-	releaseLocal := func() {
-		s.runMu.Lock()
-		if s.activeSessions[sessionID] == active {
-			delete(s.activeSessions, sessionID)
-		}
-		s.runMu.Unlock()
-	}
-	// Make the distributed lease the first run-lifecycle mutation after canvas
-	// access is authorized. All version, session, and DSL initialization happens
-	// only after other instances can observe and cancel this starting run.
-	if s.runTracker != nil {
-		registered, registerErr := s.runTracker.RegisterActiveSession(ctx, canvas.ActiveSession{
-			SessionID: sessionID,
-			Token:     lockToken,
-			UserID:    userID,
-			CanvasID:  canvasID,
-			RunID:     runID,
-		})
-		if registerErr != nil {
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-			_, _ = s.runTracker.ReleaseActiveSession(cleanupCtx, sessionID, lockToken)
-			cleanupCancel()
-			releaseLocal()
-			cancelRun()
-			return nil, fmt.Errorf("RunAgent: register active session: %w: %w", registerErr, ErrAgentStorageError)
-		}
-		if !registered {
-			releaseLocal()
-			cancelRun()
-			return nil, ErrAgentSessionBusy
-		}
-	}
-
+	// Subscribe once for the whole wait. The group is dropped on every exit
+	// path (acquire, cancel, registration error), so a cancelled or failed
+	// waiter never leaves a stale entry behind.
 	s.runMu.Lock()
-	if _, exists := s.activeSessions[sessionID]; exists {
-		s.runMu.Unlock()
-		if s.runTracker != nil {
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-			_, _ = s.runTracker.ReleaseActiveSession(cleanupCtx, sessionID, lockToken)
-			cleanupCancel()
-		}
-		cancelRun()
-		return nil, ErrAgentSessionBusy
-	}
-	s.activeSessions[sessionID] = active
+	waitGroup := s.acquireSessionWaitLocked(sessionID)
 	s.runMu.Unlock()
+	defer func() {
+		s.runMu.Lock()
+		s.releaseSessionWaitLocked(sessionID, waitGroup)
+		s.runMu.Unlock()
+	}()
+	// Accept concurrent questions, but serialize stateful runs so checkpoints
+	// and persisted state cannot be overwritten by another run of this session.
+	// Waiters block on the in-process release channel; the slow ticker only
+	// probes distributed leases held by another process.
+	recheck := time.NewTicker(time.Second)
+	defer recheck.Stop()
+	rechecked := false
+	waitedForSession := false
+	for {
+		if err := ctx.Err(); err != nil {
+			cancelRun()
+			return nil, err
+		}
+		s.runMu.Lock()
+		waitCh := waitGroup.ch
+		_, locallyBusy := s.activeSessions[sessionID]
+		s.runMu.Unlock()
+
+		// A recheck only needs to probe the distributed lease. While another
+		// local run still owns the slot, keep waiting for its broadcast instead
+		// of re-registering and re-releasing the lease every second.
+		if !locallyBusy || !rechecked {
+			rechecked = false
+			registered := true
+			if s.runTracker != nil {
+				var registerErr error
+				registered, registerErr = s.runTracker.RegisterActiveSession(ctx, canvas.ActiveSession{
+					SessionID: sessionID,
+					Token:     lockToken,
+					UserID:    userID,
+					CanvasID:  canvasID,
+					RunID:     runID,
+				})
+				if registerErr != nil {
+					cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+					_, _ = s.runTracker.ReleaseActiveSession(cleanupCtx, sessionID, lockToken)
+					cleanupCancel()
+					cancelRun()
+					return nil, fmt.Errorf("RunAgent: register active session: %w: %w", registerErr, ErrAgentStorageError)
+				}
+			}
+			if registered {
+				s.runMu.Lock()
+				_, busy := s.activeSessions[sessionID]
+				if !busy {
+					s.activeSessions[sessionID] = active
+				}
+				s.runMu.Unlock()
+				if !busy {
+					break
+				}
+				if s.runTracker != nil {
+					cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+					_, _ = s.runTracker.ReleaseActiveSession(cleanupCtx, sessionID, lockToken)
+					cleanupCancel()
+				}
+			}
+		}
+		if err := persistQuestion(); err != nil {
+			cancelRun()
+			return nil, err
+		}
+		waitedForSession = true
+		select {
+		case <-ctx.Done():
+			cancelRun()
+			return nil, ctx.Err()
+		case <-waitCh:
+		case <-recheck.C:
+			rechecked = true
+		}
+	}
 
 	if s.runTracker == nil {
 		// Without the distributed registry, clear a marker left by a prior
@@ -1524,7 +1966,7 @@ func (s *AgentService) RunAgent(ctx context.Context, userID, canvasID, sessionID
 			_ = canvas.ClearCancel(cleanupCtx, sessionID)
 		}
 		cleanupCancel()
-		releaseLocal()
+		s.releaseLocalSession(sessionID, active)
 	}
 
 	// Start cancellation and lease watchers as soon as the active registration
@@ -1556,132 +1998,104 @@ func (s *AgentService) RunAgent(ctx context.Context, userID, canvasID, sessionID
 		releaseRegistration()
 	}()
 
-	// Load the version row up front so the run is bound to a real DSL.
-	//
-	// IDOR guard (v3.5.2 review): when the caller supplies an explicit
-	// version id, the row we load must belong to canvasID — otherwise
-	// any caller who knows a foreign version id could run that
-	// canvas's DSL against their own canvas (a clear
-	// integrity/authorization boundary breach). GetVersion (at the
-	// read path) already enforces this check; the run path did not.
-	// We mirror that check here and surface ErrUserCanvasVersionNotFound
-	// so the handler maps to a clean 404 rather than silently using
-	// the foreign DSL.
-	//
-	// DAO-error visibility (v3.5.2 review): the previous code did
-	// `versionRow, _ = ...` for both GetByID and GetLatest, which
-	// masked every database failure as "no version published" and
-	// let real ops issues hide behind the V1 placeholder answer.
-	// We now distinguish three cases:
-	//   - explicit version, row not found       → 404
-	//   - explicit version, row from other canvas → 404 (IDOR)
-	//   - explicit version, DB error            → 500 (surface it)
-	//   - latest path, no rows + no error       → fall back to canvasRow.DSL (matches Python `completion()`)
-	//   - latest path, DB error                 → 500 (surface it)
-	//
-	// v3.6 follow-up: when no published version exists, fall back to
-	// the canvas's current editable DSL (canvasRow.DSL) instead of
-	// the "no published version" placeholder. The Python reference at
-	// api/db/services/canvas_service.py:332 does the same via
-	// UserCanvasService.get_agent_dsl_with_release(agent_id,
-	// release_mode=False, tenant_id=...) when release_mode is unset
-	// on the request — the front-end's auto-save-on-run path means
-	// the editable DSL is what the user just clicked "Run" against.
-	// The buildRunFunc placeholder branch is reserved for the rare
-	// "canvas exists but has no DSL at all" edge case.
-	var (
-		versionRow *entity.UserCanvasVersion
-		dsl        map[string]any
-	)
-	if version != "" {
-		row, err := s.versionDAO.GetByID(ctx, dao.DB, version)
+	var existingSession *entity.API4Conversation
+	if s.api4ConversationDAO != nil && dao.DB != nil {
+		row, err := s.api4ConversationDAO.GetRunSession(ctx, dao.DB, sessionID, canvasID)
 		if err != nil {
-			if errors.Is(err, dao.ErrUserCanvasVersionNotFound) {
-				return nil, fmt.Errorf("RunAgent: load version %q: %w", version, err)
-			}
-			// Wrap DB-side errors with ErrAgentStorageError so
-			// the handler maps them to CodeServerError (500)
-			// with a sanitized message — raw DAO strings
-			// (DSNs, table names, gorm stack frames) MUST NOT
-			// reach the client.
-			return nil, fmt.Errorf("RunAgent: load version %q: %w: %w", version, err, ErrAgentStorageError)
+			return nil, fmt.Errorf("RunAgent: load session %q: %w: %w", sessionID, err, ErrAgentStorageError)
 		}
-		if row.UserCanvasID != canvasID {
-			// IDOR — caller asked to run version X against canvas
-			// Y, but version X belongs to canvas Z. Surface the
-			// same "not found" envelope the read path uses.
-			return nil, fmt.Errorf(
-				"RunAgent: version %q belongs to canvas %q, not %q: %w",
-				version, row.UserCanvasID, canvasID,
-				dao.ErrUserCanvasVersionNotFound,
-			)
-		}
-		versionRow = row
-	}
-	if versionRow == nil {
-		row, lerr := s.versionDAO.GetLatest(ctx, dao.DB, canvasID)
-		switch {
-		case lerr == nil:
-			versionRow = row
-		case errors.Is(lerr, dao.ErrUserCanvasVersionNotFound):
-			// No published version — fall back to the canvas's
-			// current editable DSL (see v3.6 follow-up comment
-			// above). Mirrors Python's
-			// `get_agent_dsl_with_release(...release_mode=False)`
-			// fallback in completion().
-			if len(canvasRow.DSL) > 0 {
-				dsl = dslpkg.NormalizeForRun(canvasRow.DSL)
+		if row != nil {
+			if err := checkAgentSessionRunPermission(ctx, row); err != nil {
+				return nil, fmt.Errorf("RunAgent: session %q not found: %w", sessionID, err)
 			}
-		default:
-			// Wrap DB-side errors with ErrAgentStorageError
-			// for the same reason as above (no DAO-string
-			// leak to the client).
-			return nil, fmt.Errorf("RunAgent: load latest version for canvas %q: %w: %w", canvasID, lerr, ErrAgentStorageError)
+			version = ""
+			if row.AgentVersionID != nil {
+				version = *row.AgentVersionID
+			}
+			existingSession = row
 		}
 	}
-	if dsl == nil {
+
+	paused := s.runner != nil && s.runner.Peek(canvasID, sessionID)
+	var resumeInterruptID string
+	if userInput != nil && s.runTracker != nil {
+		interruptID, ok, err := s.runTracker.GetInterruptID(ctx, runID)
+		if err != nil && !paused {
+			return nil, fmt.Errorf("RunAgent: load pending interrupt: %w: %w", err, ErrAgentStorageError)
+		}
+		if err == nil && ok {
+			resumeInterruptID = interruptID
+			paused = true
+		}
+	}
+
+	var versionRow *entity.UserCanvasVersion
+	var dsl map[string]any
+	if version == "" {
+		if waitedForSession {
+			canvasRow, err = s.loadCanvasForUser(ctx, canvasID, permission.OperationRun)
+			if err != nil {
+				return nil, err
+			}
+		}
+		dsl = dslpkg.NormalizeForRun(canvasRow.DSL)
+	} else {
+		versionRow, err = s.getAgentSessionVersion(ctx, canvasID, version)
+		if errors.Is(err, dao.ErrUserCanvasVersionNotFound) {
+			return nil, fmt.Errorf("RunAgent: load version %q: %w", version, err)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("RunAgent: resolve session version: %w: %w", err, ErrAgentStorageError)
+		}
 		dsl = normalisedDSLForRun(versionRow)
 	}
-	sessionFound := false
-	if sessionID != "" && s.api4ConversationDAO != nil {
-		session, sessionErr := s.api4ConversationDAO.GetBySessionID(ctx, dao.DB, sessionID, canvasID)
-		if sessionErr != nil {
-			return nil, fmt.Errorf("RunAgent: load session %q: %w: %w", sessionID, sessionErr, ErrAgentStorageError)
-		}
-		if session != nil && session.UserID != userID {
-			return nil, fmt.Errorf("RunAgent: session %q not found: %w", sessionID, dao.ErrUserCanvasNotFound)
-		}
-		sessionFound = session != nil
-		if session != nil && len(session.DSL) > 0 {
-			dsl = dslpkg.NormalizeForRun(session.DSL)
+	var sessionState entity.JSONMap
+	if existingSession != nil {
+		sessionState = existingSession.RuntimeState
+	}
+	if len(dsl) > 0 {
+		dsl = dslpkg.ResetForNewSession(dsl)
+		if version == "" {
+			dslpkg.RestoreConversationState(dsl, sessionState)
+		} else {
+			dslpkg.RestoreSessionState(dsl, sessionState)
 		}
 	}
-	// A handler may allocate the session id before calling RunAgent so the
-	// effective id is available even when the run emits no events. Treat an
-	// absent conversation row as a first touch regardless of who generated the
-	// id; there is still only one business identity (session_id).
-	if !sessionFound || newSession {
-		// The editable/released canvas can be a runtime replica from another
-		// conversation. A new session may reuse its graph, memory, and env state,
-		// but must never inherit conversation history or an execution path.
-		dsl = dslpkg.ResetForNewSession(dsl)
-		if err = s.createAgentRunSession(ctx, sessionID, userID, canvasID, dsl, versionRow, userInput); err != nil {
+	if hasIngestionComponents(dsl) {
+		return nil, fmt.Errorf("ingestion components require canvas preview: %w", license.ErrFeatureDisabled)
+	}
+
+	if err := validateAgentChatModels(ctx, agentTenantID, dsl); err != nil {
+		return nil, err
+	}
+	if err := component.ValidateDynamicEntries(dsl); err != nil {
+		return nil, fmt.Errorf("RunAgent: %w", err)
+	}
+	// A trusted boundary may allocate the session id before calling RunAgent so
+	// the effective id is available even when the run emits no events.
+	if existingSession == nil {
+		if err = s.createAgentRunSession(ctx, sessionID, canvasID, versionRow, userInput); err != nil {
 			return nil, fmt.Errorf("RunAgent: create session %q: %w: %w", sessionID, err, ErrAgentStorageError)
 		}
 	}
 
+	if err := persistQuestion(); err != nil {
+		return nil, err
+	}
 	run := s.buildRunFunc(canvasID, versionRow, dsl)
 
 	root := map[string]any{
-		"canvas_id":  canvasID,
-		"version_id": version,
-		"session_id": sessionID,
-		"user_id":    userID,
+		"__message_id__": messageID,
+		"canvas_id":      canvasID,
+		"version_id":     version,
+		"session_id":     sessionID,
+		"user_id":        userID,
 	}
-	// The session row above was created by this request (first touch);
-	// if the run then fails, the run closure drops the row again so a
-	// failed exploration never shows up in the session list.
-	if !sessionFound || newSession {
+	if !paused {
+		root["__force_new_run__"] = true
+	}
+	// Drop failed first-touch sessions only when there was no user question.
+	if existingSession == nil && stringifyAgentUserInput(agentRunQuery(userInput)) == "" {
 		root["__drop_session_on_failure__"] = true
 	}
 	// The stable run id is derived from the canvas and session. It is only a
@@ -1689,11 +2103,9 @@ func (s *AgentService) RunAgent(ctx context.Context, userID, canvasID, sessionID
 	// cancellation identity.
 	// Recover a pending UserFillUp interrupt from Redis when this request
 	// lands on a different process.
-	if userInput != nil && s.runTracker != nil {
-		if interruptID, ok, ierr := s.runTracker.GetInterruptID(ctx, runID); ierr == nil && ok {
-			root["__resume_interrupt_id__"] = interruptID
-			root["__resume_data__"] = userInput
-		}
+	if resumeInterruptID != "" {
+		root["__resume_interrupt_id__"] = resumeInterruptID
+		root["__resume_data__"] = userInput
 	}
 	if userInput != nil {
 		root["user_input"] = userInput
@@ -1715,17 +2127,13 @@ func (s *AgentService) RunAgent(ctx context.Context, userID, canvasID, sessionID
 	if payload, ok := ctx.Value(webhookPayloadKey{}).(map[string]any); ok && payload != nil {
 		root["webhook_payload"] = payload
 	}
-	// Match Python's @add_tenant_id_to_kwargs behavior for runtime
-	// components and model credential lookup: the canvas runs under
-	// the current caller's tenant id. Team-agent access was already
-	// authorized by loadCanvasForUser above; do not replace this with
-	// an arbitrary joined team tenant or LLM credential lookup can miss
-	// the caller's configured provider key.
-	root["tenant_id"] = userID
+	// Runtime resources use the canvas tenant; root["user_id"] retains the
+	// authenticated runner for caller-scoped permission checks and conversation data.
+	root["tenant_id"] = agentTenantID
 
 	// Preserve the historical RunTracker tenant dimension separately.
-	// Existing tests and log filters expect the joined tenant id in the
-	// run hash, but runtime state must keep tenant_id=userID.
+	// Existing tests and log filters expect the caller's joined tenant id
+	// in the run hash.
 	if tenantIDs, terr := s.userTenantDAO.GetTenantIDsByUserID(ctx, dao.DB, userID); terr == nil && len(tenantIDs) > 0 {
 		root["run_tenant_id"] = tenantIDs[0]
 	} else if terr != nil {
@@ -1759,6 +2167,7 @@ func (s *AgentService) RunAgent(ctx context.Context, userID, canvasID, sessionID
 		case <-lifecycleDone:
 		}
 	}()
+	runCtx = withAgentEventLog(runCtx, agentTenantID, userID, canvasID, version, dsl)
 	inner := s.runner.Run(runCtx, run, canvasID, sessionID, userInput, root)
 
 	out := make(chan canvas.RunEvent, 8)
@@ -1800,6 +2209,82 @@ func (s *AgentService) RunAgent(ctx context.Context, userID, canvasID, sessionID
 	return out, nil
 }
 
+// runReleasedAgent runs the most recently published version of a canvas.
+// Public agent runs keep using RunAgent's editable/latest-version behavior;
+// this path is reserved for the agentbot release=true contract.
+func (s *AgentService) runReleasedAgent(ctx context.Context, canvasID, sessionID string, userInput any, files []map[string]interface{}) (<-chan canvas.RunEvent, error) {
+	version, err := s.versionDAO.GetLatestReleased(ctx, dao.DB, canvasID)
+	if err != nil {
+		return nil, fmt.Errorf("load latest released version for canvas %q: %w", canvasID, err)
+	}
+	return s.RunAgent(ctx, canvasID, sessionID, version.ID, userInput, files)
+}
+
+// validateAgentChatModels rejects stale Agent model references before execution.
+// It resolves models in the canvas tenant and checks access for the actual
+// caller. Agent components always invoke a chat model; model-free
+// canvases contain no Agent component and pass through.
+func validateAgentChatModels(ctx context.Context, tenantID string, dsl map[string]any) error {
+	return validateAgentChatModelReferences(ctx, tenantID, dsl, false)
+}
+
+func validateAgentChatModelReferences(ctx context.Context, tenantID string, dsl map[string]any, draft bool) error {
+	c, err := canvas.DecodeFromDSL(dsl)
+	if err != nil {
+		return nil
+	}
+	modelFactory := NewModelFactory()
+	for _, node := range c.Components {
+		if !strings.EqualFold(node.Obj.ComponentName, "Agent") {
+			continue
+		}
+		for _, field := range []string{"model_id", "llm_id"} {
+			if value := node.Obj.Params[field]; value != nil {
+				if _, ok := value.(string); !ok {
+					return fmt.Errorf("Agent %s must be a string", field)
+				}
+			}
+		}
+		modelRef, ok := node.Obj.Params["model_id"].(string)
+		if !ok {
+			modelRef, _ = node.Obj.Params["llm_id"].(string)
+		}
+		if _, err := modelFactory.ResolveInfo(permission.WithTenantID(ctx, tenantID), entity.ModelTypeChat, modelRef); err != nil {
+			if draft && (errors.Is(err, errModelConfigUnavailable) || errors.Is(err, gorm.ErrRecordNotFound)) && !errors.Is(err, permission.ErrPermissionDenied) && !errors.Is(err, permission.ErrResourceNotFound) {
+				continue
+			}
+			if errors.Is(err, errModelConfigUnavailable) || errors.Is(err, gorm.ErrRecordNotFound) {
+				return errors.New("The configured chat model is missing or unavailable. Please select a valid model.")
+			}
+			return fmt.Errorf("validate Agent chat model: %w: %w", err, ErrAgentStorageError)
+		}
+	}
+	return nil
+}
+
+func checkAgentSessionRunPermission(ctx context.Context, session *entity.API4Conversation) error {
+	if session.IsEmbedWeb() && ctx.Value(agentEmbedWebContextKey{}) != true {
+		return errEmbedWebSessionReadOnly
+	}
+	if grant, ok := ctx.Value(channelAgentSessionContextKey{}).(channelAgentSession); ok &&
+		grant.sessionID == session.ID && grant.targetID == session.DialogID &&
+		session.Source != nil && *session.Source == string(entity.AgentSessionSourceChatChannel) {
+		return nil
+	}
+	err := permission.NewDatabaseChecker(dao.DB).CheckResource(
+		ctx,
+		permission.ResourceRef{Kind: permission.ResourceKindAgentSession, ID: session.ID},
+		permission.OperationRun,
+	)
+	if errors.Is(err, permission.ErrPermissionDenied) || errors.Is(err, permission.ErrResourceNotFound) {
+		return dao.ErrUserCanvasNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("check agent session run permission: %w: %w", err, ErrAgentStorageError)
+	}
+	return nil
+}
+
 // buildRunFunc assembles the per-run RunFunc the orchestrator (canvas.Runner)
 // drives.
 //
@@ -1812,15 +2297,8 @@ func (s *AgentService) RunAgent(ctx context.Context, userID, canvasID, sessionID
 // workflow, and surfaces real output through the Runner's existing
 // answer-extraction contract.
 //
-// Nil-versionRow guard: the RunAgent call site treats "no version
-// published" as a legal state and passes nil. We extract sessionID
-// safely and, when both versionRow and dsl are empty, fall back to
-// a graceful "no published version" placeholder so the SSE surface
-// still flows (TestRunAgent_NoVersionPublishedPlaceholder pins this
-// behavior). The placeholder is written into state.Outputs under
-// (cpn="answer", bucket="answer") so the answer extraction in
-// first-pass lookup picks it up; the same trick the V1 placeholder
-// used (the v3.5.2 fix landed this, and we keep it).
+// An empty draft snapshot emits the existing "no published version"
+// placeholder through the same answer extraction path as a compiled run.
 //
 // Resume path: Runner.Run injects (__resume_interrupt_id__,
 // __resume_data__) into root when userInput arrives on a session
@@ -1833,6 +2311,13 @@ func (s *AgentService) buildRunFunc(canvasID string, versionRow *entity.UserCanv
 	return func(ctx context.Context, root map[string]any) (runState *canvas.CanvasState, runErr error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		ctx, err := prepareAgentOutput(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if err := component.ValidateDynamicEntries(dsl); err != nil {
+			return nil, runtime.NewUserFacingError(err.Error())
 		}
 
 		// Install a per-run token usage sink so every LLM call inside
@@ -1847,9 +2332,8 @@ func (s *AgentService) buildRunFunc(canvasID string, versionRow *entity.UserCanv
 		sessionID, _ := root["__session_id__"].(string)
 		userID, _ := root["user_id"].(string)
 
-		// A failed first-touch run must not leave the freshly-created
-		// empty session row behind — otherwise every failed exploration
-		// inflates the session list with a title-less conversation.
+		// A failed first-touch run with no question should not leave an empty session.
+		// Sessions with accepted user questions remain in history on failure.
 		// Interrupts (UserFillUp waits) and user-initiated cancels keep
 		// the row: both are resumable, visible states, not failures.
 		if dropOnFailure, _ := root["__drop_session_on_failure__"].(bool); dropOnFailure {
@@ -1912,6 +2396,10 @@ func (s *AgentService) buildRunFunc(canvasID string, versionRow *entity.UserCanv
 		startedAt := float64(time.Now().UnixNano()) / 1e9
 
 		userInput := root["user_input"]
+		filteredResponse := ""
+		if err := compliance.ValidateQuestion(ctx, stringifyAgentUserInput(agentRunQuery(userInput))); err != nil {
+			filteredResponse = err.Error()
+		}
 
 		resumeID, isResume := root["__resume_interrupt_id__"].(string)
 		if !isResume || resumeID == "" {
@@ -1922,10 +2410,16 @@ func (s *AgentService) buildRunFunc(canvasID string, versionRow *entity.UserCanv
 		runID := runIDFor(canvasID, root)
 		state := canvas.NewCanvasState(runID, sessionID)
 
-		// Graceful placeholder: no version published AND no DSL.
-		if versionRow == nil && len(dsl) == 0 {
-			answer := fmt.Sprintf("No published version found for canvas %q — publish a version before running.", canvasID)
+		// Complete filtered requests and unpublished canvases without running nodes.
+		if filteredResponse != "" || (versionRow == nil && len(dsl) == 0) {
+			answer := filteredResponse
+			if answer == "" {
+				answer = fmt.Sprintf("No published version found for canvas %q — publish a version before running.", canvasID)
+			}
 			state.RecordOutput("answer", "answer", answer)
+			if err := s.persistAgentRunSession(ctx, canvasID, sessionID, messageID, userInput, answer, "", nil, dsl, state, true); err != nil {
+				return nil, canvas.NewInternalRunError(fmt.Errorf("persist agent session: %w: %w", err, ErrAgentStorageError))
+			}
 			// Emit a message event so the SSE surface matches the
 			// normal-completion shape (test asserts message +
 			// workflow_finished + done for the placeholder path).
@@ -1945,6 +2439,7 @@ func (s *AgentService) buildRunFunc(canvasID string, versionRow *entity.UserCanv
 		// DSL → *Canvas.
 		c, err := decodeCanvasFromDSL(dsl)
 		if err != nil {
+			s.markAgentSessionFailed(ctx, canvasID, sessionID, "decode: "+err.Error())
 			s.markRunFailed(ctx, runID, "decode: "+err.Error())
 			return nil, err
 		}
@@ -1988,11 +2483,11 @@ func (s *AgentService) buildRunFunc(canvasID string, versionRow *entity.UserCanv
 		if c.Globals != nil {
 			for k, v := range c.Globals {
 				if strings.HasPrefix(k, "sys.") {
-					state.Sys[strings.TrimPrefix(k, "sys.")] = v
+					state.SetSys(strings.TrimPrefix(k, "sys."), v)
 				} else if strings.HasPrefix(k, "env.") {
-					state.Env[strings.TrimPrefix(k, "env.")] = v
+					state.SetEnv(strings.TrimPrefix(k, "env."), v)
 				} else {
-					state.Globals[k] = v
+					state.SetGlobal(k, v)
 				}
 			}
 		}
@@ -2002,31 +2497,32 @@ func (s *AgentService) buildRunFunc(canvasID string, versionRow *entity.UserCanv
 		}
 		state.SetMemory(c.Memory)
 		state.EnsureSysDate()
-		state.Sys["query"] = userInput
-		state.AppendCurrentUser(userInput)
-		state.AppendSysHistory("user: " + renderUserHistoryValue(userInput))
-		if uid, ok := root["user_id"].(string); ok && uid != "" {
-			state.Sys["user_id"] = uid
-		}
+		query := agentRunQuery(userInput)
+		state.SetSys("query", query)
+		state.AppendCurrentUser(query)
+		state.AppendSysHistory("user: " + renderUserHistoryValue(query))
+		// Trusted caller identity is seeded through the same entry the debug
+		// endpoint uses, so both paths agree on sys.user_id / sys.tenant_id.
+		seedUserID, _ := root["user_id"].(string)
+		seedTenantID, _ := root["tenant_id"].(string)
+		state.SeedIdentity(seedUserID, seedTenantID)
 		if canvasID != "" {
-			state.Sys["canvas_id"] = canvasID
+			state.SetSys("canvas_id", canvasID)
 		}
 		if sessionID != "" {
-			state.Sys["session_id"] = sessionID
-		}
-		if tid, ok := root["tenant_id"].(string); ok && tid != "" {
-			state.Sys["tenant_id"] = tid
+			state.SetSys("session_id", sessionID)
 		}
 		if rawFiles, ok := root["files"].([]map[string]interface{}); ok && len(rawFiles) > 0 {
 			// Only used for ParseAgentUploads (read-only); nil DocRemover means
 			// this FileService MUST NOT be used for DeleteFiles.
-			fileSvc := file.NewFileService(CheckFileTeamPermission, nil)
-			files, ferr := fileSvc.ParseAgentUploads(ctx, userID, rawFiles, beginLayoutRecognize(c))
+			fileSvc := file.NewFileService(nil)
+			files, ferr := fileSvc.ParseAgentUploads(ctx, rawFiles, beginLayoutRecognize(c))
 			if ferr != nil {
+				s.markAgentSessionFailed(ctx2, canvasID, sessionID, "parse files: "+ferr.Error())
 				s.markRunFailed(ctx2, runID, "parse files: "+ferr.Error())
 				return nil, fmt.Errorf("parse agent files: %w", ferr)
 			}
-			state.Sys["files"] = files
+			state.SetSys("files", files)
 		}
 		state.IncrementConversationTurns()
 		ctx2 = runtime.WithState(ctx2, state)
@@ -2049,7 +2545,7 @@ func (s *AgentService) buildRunFunc(canvasID string, versionRow *entity.UserCanv
 			resumeData := root["__resume_data__"]
 			delete(root, "__resume_interrupt_id__")
 			delete(root, "__resume_data__")
-			state.Sys["query"] = ""
+			state.SetSys("query", "")
 			ctx2 = compose.ResumeWithData(ctx2, resumeID, resumeData)
 		}
 
@@ -2080,7 +2576,14 @@ func (s *AgentService) buildRunFunc(canvasID string, versionRow *entity.UserCanv
 				zap.String("run", runID),
 				zap.String("type", fmt.Sprintf("%T", err)),
 				zap.Error(err))
+			s.markAgentSessionFailed(ctx2, canvasID, sessionID, "compile: "+err.Error())
 			s.markRunFailed(ctx2, runID, "compile: "+err.Error())
+			if _, ok := errors.AsType[*runtime.UserFacingError](err); ok {
+				return nil, err
+			}
+			if errors.Is(err, agenttool.ErrExeSQLNoCredentials) {
+				return nil, runtime.NewUserFacingError("ExeSQL configuration is incomplete. Set the database connection details before running the agent.")
+			}
 			return nil, canvas.NewInternalRunError(
 				fmt.Errorf("canvas compile: %w: %w", ErrAgentStorageError, err),
 			)
@@ -2096,6 +2599,10 @@ func (s *AgentService) buildRunFunc(canvasID string, versionRow *entity.UserCanv
 		if cpID != "" {
 			invokeOpts = []compose.Option{compose.WithCheckPointID(cpID)}
 		}
+		if forceNewRun, _ := root["__force_new_run__"].(bool); forceNewRun {
+			// Completed checkpoints retain node state from the previous graph.
+			invokeOpts = append(invokeOpts, compose.WithForceNewRun())
+		}
 		// On a resume, the user input is the resume payload for the
 		// previously-paused UserFillUp node — it does NOT represent
 		// a fresh sys.query. The 'BEGIN' node writes inputs["query"]
@@ -2108,11 +2615,12 @@ func (s *AgentService) buildRunFunc(canvasID string, versionRow *entity.UserCanv
 		// previously-paused branch would be silently dropped (the
 		// "second input doesn't resume" symptom reported for
 		// categorize / iteration / code / wait_input etc.).
-		wfInput := userInput
+		wfInput := agentWorkflowInput(userInput)
 		if isResume && resumeID != "" {
-			wfInput = ""
+			wfInput = map[string]any{"query": ""}
 		}
-		workflowOutput, invokeErr := cc.Workflow.Invoke(ctx2, map[string]any{"query": wfInput}, invokeOpts...)
+		runStartedAt := time.Now()
+		workflowOutput, invokeErr := cc.Workflow.Invoke(ctx2, wfInput, invokeOpts...)
 		err = invokeErr
 		if errors.Is(err, context.Canceled) || errors.Is(ctx2.Err(), context.Canceled) {
 			// A user stop or client disconnect must not be turned into a
@@ -2125,38 +2633,27 @@ func (s *AgentService) buildRunFunc(canvasID string, versionRow *entity.UserCanv
 			_ = s.runTracker.AttachCheckpoint(ctx2, runID, cpID)
 		}
 
-		// Collect answer and references from the state snapshot.
+		// Collect thinking and references from the state snapshot.
 		// node_finished events are already emitted per-node by the
 		// statePost wrappers in scheduler.go.
-		var answer string
 		var thinking string
 		var legacyReference []interface{}
-		var downloads any
 		now := float64(time.Now().UnixNano()) / 1e9
 		for _, bucket := range state.Snapshot() {
-			if v, ok := bucket["answer"].(string); ok && v != "" {
-				if answer == "" {
-					answer = v
-				}
-			}
-			if v, ok := bucket["content"].(string); ok && v != "" && answer == "" {
-				answer = v
-			}
-			if v, ok := bucket["result"].(string); ok && v != "" && answer == "" {
-				answer = v
-			}
 			if v, ok := bucket["thinking"].(string); ok && v != "" && thinking == "" {
 				thinking = v
 			}
 			if v, ok := bucket["reference"].([]interface{}); ok {
 				legacyReference = append(legacyReference, v...)
 			}
-			if v, ok := bucket["downloads"]; ok && !emptyDownloadValue(v) {
-				downloads = v
-			}
 		}
-		referencePayload := agentRunReferencePayload(state, legacyReference)
-		assistantOutput := terminalCanvasOutput(c, state, workflowOutput, answer, downloads)
+		referencePayload := agentRunReferencePayload(c, state, legacyReference)
+		assistantOutput := terminalCanvasOutput(c, state, workflowOutput, runStartedAt)
+		// The selected Message owns the answer, including empty text when it
+		// intentionally selected attachments only.
+		answer, _ := assistantOutput["content"].(string)
+		downloads := assistantOutput["downloads"]
+		attachment, _ := assistantOutput["attachment"].(map[string]any)
 		// Release any deferred Agent node that was not consumed because the
 		// downstream Message was skipped by an exception/branch path.
 		runtime.CompleteAllDeferredNodes(ctx2)
@@ -2174,17 +2671,17 @@ func (s *AgentService) buildRunFunc(canvasID string, versionRow *entity.UserCanv
 				zap.Error(err))
 			if canvas.IsInterruptError(err) {
 				resumeID := canvas.RootInterruptID(canvas.ExtractInterruptContexts(err))
-				if resumeID != "" && s.runTracker != nil {
-					_ = s.runTracker.AttachInterrupt(ctx2, runID, resumeID)
-					_ = s.runTracker.MarkWaiting(ctx2, runID)
-				}
 				if answer != "" {
-					appendAssistantHistory(state, partialAssistantOutput(answer, downloads))
+					appendAssistantHistory(state, partialAssistantOutput(answer, downloads, attachment))
 				}
-				if persistErr := s.persistAgentRunSession(ctx, canvasID, userID, sessionID, messageID, userInput, answer, thinking, referencePayload, dsl, state, answer != ""); persistErr != nil {
+				if persistErr := s.persistAgentRunSession(ctx, canvasID, sessionID, messageID, userInput, answer, thinking, referencePayload, dsl, state, answer != ""); persistErr != nil {
 					return nil, canvas.NewInternalRunError(
 						fmt.Errorf("persist interrupted agent session: %w: %w", persistErr, ErrAgentStorageError),
 					)
+				}
+				if resumeID != "" && s.runTracker != nil {
+					_ = s.runTracker.AttachInterrupt(ctx2, runID, resumeID)
+					_ = s.runTracker.MarkWaiting(ctx2, runID)
 				}
 				if answer != "" && shouldEmitMessage {
 					if !messageEventsEmitted {
@@ -2192,53 +2689,49 @@ func (s *AgentService) buildRunFunc(canvasID string, versionRow *entity.UserCanv
 					}
 
 					meData, _ := json.Marshal(canvas.MessageEndEvent{
-						Reference: referencePayload,
+						Attachment: attachment,
+						Reference:  referencePayload,
 					})
 					emit("message_end", string(meData))
 				}
 				return state, err
 			}
-			if shouldTreatAsCompletedLoopRun(err, answer) {
-				appendAssistantHistory(state, assistantOutput)
-				if persistErr := s.persistAgentRunSession(ctx, canvasID, userID, sessionID, messageID, userInput, answer, thinking, referencePayload, dsl, state, true); persistErr != nil {
+			if failureText := deferredAgentStreamFailureText(err); failureText != "" {
+				visibleAnswer := answer
+				if visibleAnswer == "" && !messageEventsEmitted && shouldEmitMessage {
+					emitAgentMessageEvents(emit, failureText, thinking, referencePayload)
+					visibleAnswer = failureText
+				}
+				if persistErr := s.persistAgentRunSession(ctx, canvasID, sessionID, messageID, userInput, visibleAnswer, thinking, referencePayload, dsl, state, visibleAnswer != ""); persistErr != nil {
+					s.markAgentSessionFailed(ctx2, canvasID, sessionID, "persist session: "+persistErr.Error())
 					s.markRunFailed(ctx2, runID, "persist session: "+persistErr.Error())
 					return nil, canvas.NewInternalRunError(
 						fmt.Errorf("persist agent session: %w: %w", persistErr, ErrAgentStorageError),
 					)
 				}
-				if !messageEventsEmitted && shouldEmitMessage {
-					emitAgentMessageEvents(emit, answer, thinking, referencePayload)
-				}
-
 				if shouldEmitMessage {
 					meData, _ := json.Marshal(canvas.MessageEndEvent{
-						Reference: referencePayload,
+						Attachment: attachment,
+						Reference:  referencePayload,
 					})
 					emit("message_end", string(meData))
 				}
-
-				wfPayload := map[string]interface{}{
-					"inputs":       map[string]any{"query": userInput},
-					"outputs":      workflowOutputs(answer, downloads),
-					"elapsed_time": now - startedAt,
-					"created_at":   now,
-				}
-				if u := usagePayload(); u != nil {
-					wfPayload["usage"] = u
-				}
-				wfData, _ := json.Marshal(wfPayload)
-				emit("workflow_finished", string(wfData))
-
-				s.markRunSucceeded(ctx2, runID)
+				s.markAgentSessionFailed(ctx2, canvasID, sessionID, "invoke: "+err.Error())
+				s.markRunFailed(ctx2, runID, "invoke: "+err.Error())
 				return state, nil
 			}
+			s.markAgentSessionFailed(ctx2, canvasID, sessionID, "invoke: "+err.Error())
 			s.markRunFailed(ctx2, runID, "invoke: "+err.Error())
-			return nil, fmt.Errorf("canvas invoke: %w", err)
+			return nil, canvasInvokeError(err)
 		}
 
-		// Emit message + message_end (mirrors Python's ans dict).
-		appendAssistantHistory(state, assistantOutput)
-		if persistErr := s.persistAgentRunSession(ctx, canvasID, userID, sessionID, messageID, userInput, answer, thinking, referencePayload, dsl, state, true); persistErr != nil {
+		// Persist the Agent answer for subsequent Agent prompts. The terminal
+		// Message output is presentation data and may wrap the answer with
+		// template literals; retaining it in the prompt history makes the model
+		// reproduce and amplify those literals on later turns.
+		appendAssistantHistory(state, partialAssistantOutput(answer, downloads, attachment))
+		if persistErr := s.persistAgentRunSession(ctx, canvasID, sessionID, messageID, userInput, answer, thinking, referencePayload, dsl, state, true); persistErr != nil {
+			s.markAgentSessionFailed(ctx2, canvasID, sessionID, "persist session: "+persistErr.Error())
 			s.markRunFailed(ctx2, runID, "persist session: "+persistErr.Error())
 			return nil, canvas.NewInternalRunError(
 				fmt.Errorf("persist agent session: %w: %w", persistErr, ErrAgentStorageError),
@@ -2250,7 +2743,8 @@ func (s *AgentService) buildRunFunc(canvasID string, versionRow *entity.UserCanv
 
 		if shouldEmitMessage {
 			meData, _ := json.Marshal(canvas.MessageEndEvent{
-				Reference: referencePayload,
+				Attachment: attachment,
+				Reference:  referencePayload,
 			})
 			emit("message_end", string(meData))
 		}
@@ -2259,7 +2753,7 @@ func (s *AgentService) buildRunFunc(canvasID string, versionRow *entity.UserCanv
 		// per-run token usage across all LLM calls in this turn.
 		wfPayload := map[string]interface{}{
 			"inputs":       map[string]any{"query": userInput},
-			"outputs":      workflowOutputs(answer, downloads),
+			"outputs":      workflowOutputsFromTerminal(assistantOutput),
 			"elapsed_time": now - startedAt,
 			"created_at":   now,
 		}
@@ -2290,16 +2784,28 @@ func beginLayoutRecognize(c *canvas.Canvas) string {
 
 func (s *AgentService) createAgentRunSession(
 	ctx context.Context,
-	sessionID, userID, agentID string,
-	runDSL map[string]any,
+	sessionID, agentID string,
 	versionRow *entity.UserCanvasVersion,
 	userInput any,
 ) error {
 	if s == nil || s.api4ConversationDAO == nil {
 		return errors.New("agent session storage is not configured")
 	}
-	source := "agent"
+	userID := permission.UserIDFromContext(ctx)
+	if userID == "" {
+		return permission.ErrUnauthenticated
+	}
+	source := string(entity.AgentSessionSourceAgent)
 	name := deriveAgentSessionName(userInput)
+	if channelRun, _ := ctx.Value(channelAgentRunContextKey{}).(bool); channelRun {
+		source = string(entity.AgentSessionSourceChatChannel)
+		if channelName := agentChannelNameFromContext(ctx); channelName != "" {
+			name = channelSessionName(name, channelName)
+		}
+	} else if ctx.Value(agentEmbedWebContextKey{}) == true {
+		source = string(entity.AgentSessionSourceEmbedWeb)
+		name = embedWebSessionName(name)
+	}
 	session := &entity.API4Conversation{
 		ID:        sessionID,
 		Name:      &name,
@@ -2307,12 +2813,10 @@ func (s *AgentService) createAgentRunSession(
 		UserID:    userID,
 		ExpUserID: &userID,
 		Message:   json.RawMessage(`[]`),
-		Reference: json.RawMessage(`[]`),
 		Source:    &source,
-		DSL:       entity.JSONMap(runDSL),
 	}
 	if versionRow != nil {
-		session.VersionTitle = versionRow.Title
+		session.AgentVersionID = &versionRow.ID
 	}
 	return s.api4ConversationDAO.Create(ctx, dao.DB, session)
 }
@@ -2340,11 +2844,7 @@ func deriveAgentSessionName(userInput any) string {
 	} else {
 		text = stringifyAgentUserInput(userInput)
 	}
-	runes := []rune(text)
-	if len(runes) > 250 {
-		runes = runes[:250]
-	}
-	return string(runes)
+	return utility.TruncateRunes(text, 250)
 }
 
 // alone for first-touch runs, canvasID + sessionID for resumed runs
@@ -2357,14 +2857,42 @@ func runIDFor(canvasID string, root map[string]any) string {
 	return canvasID
 }
 
-func workflowOutputs(content string, downloads any) any {
-	if emptyDownloadValue(downloads) {
+func workflowOutputs(content string, downloads, attachment any) any {
+	if emptyDownloadValue(downloads) && emptyAttachmentValue(attachment) {
 		return content
 	}
-	return map[string]any{
-		"content":   content,
-		"downloads": downloads,
+	out := map[string]any{"content": content}
+	if !emptyDownloadValue(downloads) {
+		out["downloads"] = downloads
 	}
+	if !emptyAttachmentValue(attachment) {
+		out["attachment"] = attachment
+	}
+	return out
+}
+
+// workflowOutputsFromTerminal preserves the terminal component's complete
+// visible content in workflow_finished while retaining the established compact
+// string shape when it has no downloads or attachment.
+func workflowOutputsFromTerminal(output map[string]any) any {
+	if len(output) == 0 {
+		return ""
+	}
+	content, _ := output["content"].(string)
+	return workflowOutputs(content, output["downloads"], output["attachment"])
+}
+
+// emptyAttachmentValue reports whether an attachment descriptor is
+// absent or empty (nil or an empty map), matching the omitempty
+// semantics of the message_end frame.
+func emptyAttachmentValue(value any) bool {
+	if value == nil {
+		return true
+	}
+	if m, ok := value.(map[string]any); ok {
+		return len(m) == 0
+	}
+	return false
 }
 
 func emptyDownloadValue(value any) bool {
@@ -2380,9 +2908,22 @@ func emptyDownloadValue(value any) bool {
 	}
 }
 
+func (s *AgentService) persistAgentRunQuestion(ctx context.Context, agentID, sessionID, messageID string, userInput any, receivedAt float64) error {
+	if sessionID == "" || s == nil || s.api4ConversationDAO == nil || dao.DB == nil {
+		return nil
+	}
+	userID := agentSessionHistoryUserID(ctx, agentID, sessionID)
+	text := stringifyAgentUserInput(agentRunQuery(userInput))
+	if text == "" {
+		return nil
+	}
+	message := map[string]interface{}{"role": "user", "content": text, "id": messageID, "created_at": receivedAt}
+	return s.api4ConversationDAO.UpdateHistory(ctx, dao.DB, sessionID, agentID, userID, nil, dao.ConversationHistoryUpdate{Message: message})
+}
+
 func (s *AgentService) persistAgentRunSession(
 	ctx context.Context,
-	agentID, userID, sessionID, messageID string,
+	agentID, sessionID, messageID string,
 	userInput any,
 	answer string,
 	thinking string,
@@ -2391,51 +2932,33 @@ func (s *AgentService) persistAgentRunSession(
 	state *canvas.CanvasState,
 	appendAssistantMessage bool,
 ) error {
+	now := float64(time.Now().UnixNano()) / 1e9
 	if sessionID == "" || s == nil || s.api4ConversationDAO == nil || dao.DB == nil {
 		return nil
 	}
-	session, err := s.api4ConversationDAO.GetBySessionID(ctx, dao.DB, sessionID, agentID)
-	if err != nil {
-		common.Warn("agent run: load session for update failed", zap.String("agent_id", agentID), zap.String("session_id", sessionID), zap.Error(err))
-		return nil
-	}
-	if session == nil || session.UserID != userID {
-		return nil
-	}
-	messages := parseAgentSessionMessages(session.Message)
-	now := time.Now().Unix()
-	if text := stringifyAgentUserInput(userInput); text != "" {
-		messages = append(messages, map[string]interface{}{"role": "user", "content": text, "id": utility.GenerateToken(), "created_at": now})
+	answer, thinking, reference = filterAgentOutput(ctx, answer, thinking, reference)
+	userID := agentSessionHistoryUserID(ctx, agentID, sessionID)
+	history := dao.ConversationHistoryUpdate{}
+	if stringifyAgentUserInput(agentRunQuery(userInput)) != "" {
+		history.QuestionID = messageID
 	}
 	if appendAssistantMessage {
-		messages = append(messages, map[string]interface{}{"role": "assistant", "content": agentSessionMessageContent(answer, thinking), "id": messageID, "created_at": now})
+		history.Message = map[string]interface{}{"role": "assistant", "content": agentSessionMessageContent(answer, thinking), "id": messageID, "created_at": now, "reference": normalizeAgentReferenceEntry(reference)}
 	}
-	if raw, err := json.Marshal(messages); err == nil {
-		session.Message = raw
-	}
-	references := parseAgentSessionReferences(session.Reference)
-	references = append(references, normalizeAgentReferenceEntry(reference))
-	if raw, err := json.Marshal(references); err == nil {
-		session.Reference = raw
+	updates := map[string]interface{}{
+		"round":  gorm.Expr("COALESCE(round, 0) + 1"),
+		"errors": nil,
 	}
 	if state != nil {
-		session.DSL = buildPersistedAgentDSL(runDSL, state)
+		updates["runtime_state"] = buildAgentSessionState(runDSL, state)
 	}
-	session.Round++
-	return s.api4ConversationDAO.Update(ctx, dao.DB, session)
+	return s.api4ConversationDAO.UpdateHistory(ctx, dao.DB, sessionID, agentID, userID, updates, history)
 }
 
-func buildPersistedAgentDSL(runDSL map[string]any, state *canvas.CanvasState) entity.JSONMap {
-	dsl := make(entity.JSONMap, len(runDSL)+3)
-	for key, value := range runDSL {
-		dsl[key] = value
-	}
-	if state == nil {
-		return dsl
-	}
-
+func buildAgentSessionState(runDSL map[string]any, state *canvas.CanvasState) entity.JSONMap {
+	saved := dslpkg.ExtractSessionState(runDSL)
 	globals := make(map[string]any)
-	if existing, ok := dsl["globals"].(map[string]any); ok {
+	if existing, ok := runDSL["globals"].(map[string]any); ok {
 		for key, value := range existing {
 			globals[key] = value
 		}
@@ -2448,13 +2971,20 @@ func buildPersistedAgentDSL(runDSL map[string]any, state *canvas.CanvasState) en
 				globals[key] = value
 			}
 		case strings.HasPrefix(key, "env."):
-			if value, exists := envValues[strings.TrimPrefix(key, "env.")]; exists {
-				globals[key] = value
-			}
+			continue
 		default:
 			if value, exists := globalValues[key]; exists {
 				globals[key] = value
 			}
+		}
+	}
+	// Save variables assigned by workflow nodes even when the DSL has no default.
+	for key, value := range envValues {
+		globals["env."+key] = value
+	}
+	for key, value := range globalValues {
+		if strings.HasPrefix(key, "begin@") {
+			globals[key] = value
 		}
 	}
 	for _, key := range []string{"query", "user_id", "conversation_turns", "files", "history", "date"} {
@@ -2463,26 +2993,45 @@ func buildPersistedAgentDSL(runDSL map[string]any, state *canvas.CanvasState) en
 		}
 	}
 
-	dsl["globals"] = globals
-	dsl["history"] = canvas.EncodeHistory(state.SnapshotHistory())
-	dsl["memory"] = canvas.EncodeMemory(state.SnapshotMemory())
-	return dsl
+	saved["globals"] = globals
+	saved["history"] = canvas.EncodeHistory(state.SnapshotHistory())
+	saved["memory"] = canvas.EncodeMemory(state.SnapshotMemory())
+	return saved
 }
 
-func agentRunReferencePayload(state *canvas.CanvasState, legacyChunks []interface{}) map[string]interface{} {
+func agentRunReferencePayload(c *canvas.Canvas, state *canvas.CanvasState, legacyChunks []interface{}) map[string]interface{} {
+	var reference map[string]interface{}
 	if state != nil {
-		if reference := state.GetRetrievalReference(); len(reference) > 0 {
-			return reference
+		reference = state.GetRetrievalReference()
+	}
+	if len(reference) == 0 {
+		if len(legacyChunks) == 0 {
+			return nil
+		}
+		reference = map[string]interface{}{
+			"chunks":   legacyChunks,
+			"doc_aggs": []interface{}{},
+			"total":    len(legacyChunks),
 		}
 	}
-	if len(legacyChunks) == 0 {
-		return nil
+	if c != nil && state != nil {
+		snapshot := state.Snapshot()
+		hasAgent, cite := false, false
+		for cpnID, component := range c.Components {
+			if !strings.EqualFold(component.Obj.ComponentName, "Agent") || len(snapshot[cpnID]) == 0 {
+				continue
+			}
+			hasAgent = true
+			if enabled, _ := component.Obj.Params["cite"].(bool); enabled {
+				cite = true
+				break
+			}
+		}
+		if hasAgent && !cite {
+			delete(reference, "doc_aggs")
+		}
 	}
-	return map[string]interface{}{
-		"chunks":   legacyChunks,
-		"doc_aggs": []interface{}{},
-		"total":    len(legacyChunks),
-	}
+	return reference
 }
 
 func stringifyAgentUserInput(userInput any) string {
@@ -2499,6 +3048,20 @@ func stringifyAgentUserInput(userInput any) string {
 	}
 }
 
+func agentRunQuery(userInput any) any {
+	if values, ok := userInput.(map[string]any); ok {
+		return values["query"]
+	}
+	return userInput
+}
+
+func agentWorkflowInput(userInput any) map[string]any {
+	if values, ok := userInput.(map[string]any); ok {
+		return maps.Clone(values)
+	}
+	return map[string]any{"query": userInput}
+}
+
 func appendAssistantHistory(state *canvas.CanvasState, payload map[string]any) {
 	if state == nil {
 		return
@@ -2507,10 +3070,13 @@ func appendAssistantHistory(state *canvas.CanvasState, payload map[string]any) {
 	state.AppendSysHistory("assistant: " + pythonHistoryRepr(payload))
 }
 
-func partialAssistantOutput(answer string, downloads any) map[string]any {
+func partialAssistantOutput(answer string, downloads, attachment any) map[string]any {
 	output := map[string]any{"content": answer}
 	if !emptyDownloadValue(downloads) {
 		output["downloads"] = downloads
+	}
+	if !emptyAttachmentValue(attachment) {
+		output["attachment"] = attachment
 	}
 	return output
 }
@@ -2519,18 +3085,27 @@ func terminalCanvasOutput(
 	c *canvas.Canvas,
 	state *canvas.CanvasState,
 	workflowOutput map[string]any,
-	answer string,
-	downloads any,
+	runStartedAt time.Time,
 ) map[string]any {
 	terminalIDs := make([]string, 0)
+	messageIDs := make([]string, 0)
 	if c != nil {
 		for cpnID, component := range c.Components {
-			if len(component.Downstream) == 0 {
+			if strings.EqualFold(component.Obj.ComponentName, "Message") {
+				messageIDs = append(messageIDs, cpnID)
+			}
+			if c.NodeParents[cpnID] != "" || strings.EqualFold(component.Obj.ComponentName, "ExitLoop") {
+				continue
+			}
+			// Successful workflow output names the actual outer terminals,
+			// including macros whose declared downstream belongs to their body.
+			if _, ok := workflowOutput[cpnID]; ok || len(component.Downstream) == 0 {
 				terminalIDs = append(terminalIDs, cpnID)
 			}
 		}
 	}
 	sort.Strings(terminalIDs)
+	sort.Strings(messageIDs)
 	for _, cpnID := range terminalIDs {
 		if output, ok := workflowOutput[cpnID].(map[string]any); ok && len(output) > 0 {
 			return cloneCanvasOutput(output)
@@ -2540,18 +3115,30 @@ func terminalCanvasOutput(
 		snapshot := state.Snapshot()
 		for _, cpnID := range terminalIDs {
 			if output := snapshot[cpnID]; len(output) > 0 {
-				return cloneCanvasOutput(output)
+				created, _ := output["_created_time"].(string)
+				createdAt, err := time.Parse(time.RFC3339Nano, created)
+				if err == nil && !createdAt.Before(runStartedAt) {
+					return cloneCanvasOutput(output)
+				}
 			}
 		}
+		// A Message may have emitted a prompt before the next node paused.
+		// Persist that partial answer, but never replay an earlier turn.
+		var partial map[string]any
+		latest := runStartedAt
+		for _, cpnID := range messageIDs {
+			output := snapshot[cpnID]
+			created, _ := output["_created_time"].(string)
+			createdAt, err := time.Parse(time.RFC3339Nano, created)
+			if err == nil && !createdAt.Before(latest) {
+				partial, latest = output, createdAt
+			}
+		}
+		if partial != nil {
+			return cloneCanvasOutput(partial)
+		}
 	}
-	if len(workflowOutput) > 0 {
-		return cloneCanvasOutput(workflowOutput)
-	}
-	fallback := map[string]any{"content": answer}
-	if !emptyDownloadValue(downloads) {
-		fallback["downloads"] = downloads
-	}
-	return fallback
+	return map[string]any{}
 }
 
 func cloneCanvasOutput(input map[string]any) map[string]any {
@@ -2683,10 +3270,10 @@ func pythonOutputKeyPriority(key string) int {
 
 // tenantIDFromRoot returns the optional run-tracker tenant id that
 // RunAgent populated on the root map. Runtime components use
-// root["tenant_id"] / state.Sys["tenant_id"] for the caller tenant;
-// RunTracker keeps the historical joined-tenant dimension separately.
-// Empty when absent — the RunTracker stores "" as the tenant id, which
-// the test suite already exercises.
+// root["tenant_id"] / state.Sys["tenant_id"] for the canvas tenant, while
+// root["user_id"] / state.Sys["user_id"] retain the actual caller. RunTracker
+// keeps its historical joined-tenant dimension separately. Empty when absent
+// — the RunTracker stores "" as the tenant id, which the test suite exercises.
 func tenantIDFromRoot(root map[string]any) string {
 	if s, ok := root["run_tenant_id"].(string); ok {
 		return s
@@ -2697,16 +3284,37 @@ func tenantIDFromRoot(root map[string]any) string {
 	return ""
 }
 
-func shouldTreatAsCompletedLoopRun(err error, answer string) bool {
-	if err == nil || answer == "" {
-		return false
+// deferredAgentStreamFailureText returns the user-facing failure text the
+// Message component recorded when its deferred consumption of an Agent
+// stream failed. Python surfaces that same text through the failing node's
+// outputs into the chat stream instead of aborting the SSE conversation
+// with an error frame, so the run handler keeps it in the message flow.
+// Cancellation and timeouts stay run-level errors.
+func deferredAgentStreamFailureText(err error) string {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return ""
+	}
+	var deferred *runtime.DeferredStreamError
+	if !errors.As(err, &deferred) {
+		return ""
+	}
+	return strings.TrimSpace(deferred.FailureText())
+}
+
+func canvasInvokeError(err error) error {
+	if err == nil {
+		return nil
 	}
 	msg := err.Error()
-	return strings.Contains(msg, "[GraphRunError] no tasks to execute")
+	if strings.Contains(msg, "[GraphRunError] no tasks to execute") &&
+		strings.Contains(msg, "last completed nodes: [Switch:") {
+		return errors.New("agent invoke: Switch routing stopped because no connected branch matched the condition; check the Switch branches")
+	}
+	return fmt.Errorf("agent invoke: %w", err)
 }
 
 // markRunSucceeded records the run as completed successfully via
-// the Redis-backed RunTracker. No-op when tracker is nil (test path)
+// the Kvrocks-backed RunTracker. No-op when tracker is nil (test path)
 // or when the underlying Redis call fails (degraded boot).
 func (s *AgentService) markRunSucceeded(ctx context.Context, runID string) {
 	if s.runTracker == nil {
@@ -2721,7 +3329,7 @@ func (s *AgentService) markRunSucceeded(ctx context.Context, runID string) {
 }
 
 // markRunFailed records the run as failed (with reason) via the
-// Redis-backed RunTracker. No-op when tracker is nil or the
+// Kvrocks-backed RunTracker. No-op when tracker is nil or the
 // underlying Redis call fails.
 func (s *AgentService) markRunFailed(ctx context.Context, runID, reason string) {
 	if s.runTracker == nil {
@@ -2732,6 +3340,21 @@ func (s *AgentService) markRunFailed(ctx context.Context, runID, reason string) 
 			zap.String("run_id", runID),
 			zap.String("reason", reason),
 			zap.Error(err))
+	}
+}
+
+// markAgentSessionFailed keeps the persisted agent log state aligned with the
+// run tracker. A streamed failure may still return a user-facing message, but
+// it must remain a failed execution in the session history.
+func (s *AgentService) markAgentSessionFailed(ctx context.Context, canvasID, sessionID, reason string) {
+	if s == nil || s.api4ConversationDAO == nil || dao.DB == nil || sessionID == "" {
+		return
+	}
+	userID := agentSessionHistoryUserID(ctx, canvasID, sessionID)
+	if err := s.api4ConversationDAO.UpdateHistory(ctx, dao.DB, sessionID, canvasID, userID,
+		map[string]interface{}{"errors": reason}, dao.ConversationHistoryUpdate{}); err != nil {
+		common.Warn("agent run: persist failed session status failed",
+			zap.String("session_id", sessionID), zap.Error(err))
 	}
 }
 
@@ -2750,7 +3373,8 @@ func normalisedDSLForRun(v *entity.UserCanvasVersion) map[string]any {
 // the local run context when present and publishes a session-scoped Redis
 // marker for an owning instance. Unknown and finished sessions are idempotent
 // successes.
-func (s *AgentService) CancelSessionRun(ctx context.Context, userID, sessionID string) error {
+func (s *AgentService) CancelSessionRun(ctx context.Context, sessionID string) error {
+	userID := permission.UserIDFromContext(ctx)
 	s.runMu.Lock()
 	active := s.activeSessions[sessionID]
 	s.runMu.Unlock()

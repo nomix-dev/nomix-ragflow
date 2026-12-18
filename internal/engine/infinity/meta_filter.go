@@ -22,6 +22,8 @@ import (
 	"strconv"
 	"strings"
 
+	"ragflow/internal/common"
+
 	infinity "github.com/infiniflow/infinity-go-sdk"
 )
 
@@ -158,10 +160,10 @@ func (t *MetaFilterTranslator) translateIn(key string, value interface{}, flt ma
 
 	var conditions []string
 	if len(stringParts) > 0 {
-		conditions = append(conditions, "("+strings.Join(stringParts, " OR ")+")")
+		conditions = append(conditions, joinBalanced(stringParts, " OR "))
 	}
 	if len(numParts) > 0 {
-		conditions = append(conditions, "("+strings.Join(numParts, " OR ")+")")
+		conditions = append(conditions, joinBalanced(numParts, " OR "))
 	}
 
 	return "(" + strings.Join(conditions, " OR ") + ")"
@@ -263,8 +265,13 @@ func BuildInfinityFilter(filters []map[string]interface{}, logic string) (string
 	if logic == "or" {
 		joiner = " OR "
 	}
+	if len(fragments) == 0 {
+		return "()", nil
+	}
 
-	return "(" + strings.Join(fragments, joiner) + ")", nil
+	// Balanced so a long OR chain (many metadata values) cannot exceed Infinity's
+	// Thrift expression depth (see joinBalanced).
+	return joinBalanced(fragments, joiner), nil
 }
 
 // IsPushdownSupported checks if all filters can be pushed down
@@ -428,21 +435,7 @@ func escapeLikeWildcards(text string) string {
 
 // coerceToFloat tries to convert interface{} to float64
 func coerceToFloat(value interface{}) (float64, bool) {
-	switch v := value.(type) {
-	case float64:
-		return v, true
-	case float32:
-		return float64(v), true
-	case int:
-		return float64(v), true
-	case int64:
-		return float64(v), true
-	case string:
-		if f, err := strconv.ParseFloat(v, 64); err == nil {
-			return f, true
-		}
-	}
-	return 0, false
+	return common.ToFloat(value)
 }
 
 // isNumericZero checks if value is numeric zero (0, 0.0, etc.)

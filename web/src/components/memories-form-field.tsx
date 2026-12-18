@@ -26,6 +26,7 @@ import { MultiSelect } from './ui/multi-select';
 type MemoriesFormFieldProps = {
   label: string;
   name?: string;
+  required?: boolean;
 };
 
 function MemoryLabel({ text }: { text: string }) {
@@ -78,7 +79,12 @@ export function useDisableDifferenceEmbeddingMemory(name: string) {
             name={item.name}
           />
         ),
-        suffix: <MemoryLabel text={item.embd_name || item.embd_id} />,
+        suffix: (
+          <section className="flex gap-2">
+            {item.nickname && <MemoryLabel text={item.nickname} />}
+            <MemoryLabel text={item.embd_name || item.embd_id} />
+          </section>
+        ),
         value: item.id,
         disabled: item.embd_id !== selectedEmbedId && selectedEmbedId !== '',
       };
@@ -93,12 +99,13 @@ export function useDisableDifferenceEmbeddingMemory(name: string) {
 export function MemoriesFormField({
   label,
   name = 'memory_ids',
+  required = false,
 }: MemoriesFormFieldProps) {
   const { t } = useTranslation();
   const { options } = useDisableDifferenceEmbeddingMemory(name);
 
   return (
-    <RAGFlowFormItem name={name} label={label}>
+    <RAGFlowFormItem name={name} label={label} required={required}>
       {(field) => (
         <MultiSelect
           options={options}

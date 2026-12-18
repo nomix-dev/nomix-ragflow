@@ -4,6 +4,8 @@ import {
 } from '@/components/list-filter-bar/interface';
 import { useTranslate } from '@/hooks/common-hooks';
 import { useGetDocumentFilter } from '@/hooks/use-document-request';
+import { formatDate } from '@/utils/date';
+import { RunningStatus } from '@/constants/knowledge';
 import { useMemo } from 'react';
 
 export const EMPTY_METADATA_FIELD = 'empty_metadata';
@@ -26,8 +28,12 @@ export function useSelectDatasetFilters() {
     if (filter.run_status) {
       list = Object.keys(filter.run_status).map((x) => ({
         id: x,
-        label: t(`runningStatus${x}`),
-        count: filter.run_status[x as unknown as number],
+        label: t(
+          x === RunningStatus.QUEUED
+            ? 'runningStatusQueued'
+            : `runningStatus${x}`,
+        ),
+        count: filter.run_status[x],
       }));
     }
     if (filter.metadata) {
@@ -54,7 +60,9 @@ export function useSelectDatasetFilters() {
             list: Object.keys(filter.metadata[x]).map((y) => ({
               id: y.toString(),
               field: y.toString(),
-              label: y.toString(),
+              label: /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(y)
+                ? formatDate(y)
+                : y.toString(),
               value: [y],
               count: filter.metadata[x][y],
             })),
@@ -87,3 +95,9 @@ export function useSelectDatasetFilters() {
   };
   return { filters, onOpenChange, filterGroup };
 }
+
+/*
+ * Enterprise modifications - keep on sync from open-source ragflow.
+ * - Format ISO metadata datetime labels for display in this dataset-only hook;
+ *   the shared filter component has no enterprise overlay for value formatting.
+ */

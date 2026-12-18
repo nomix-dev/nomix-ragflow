@@ -2,11 +2,11 @@
   "name": "MiniMax",
   "rank": 987,
   "url": {
-    "default": "https://api.minimaxi.com",
+    "default": "https://api.minimax.cn",
     "global": "https://api.minimax.io"
   },
   "url_suffix": {
-    "chat": "v1/text/chatcompletion_v2",
+    "chat": "v1/chat/completions",
     "models": "v1/models",
     "tts": "v1/t2a_v2",
     "files": "v1/files/list"
@@ -14,11 +14,41 @@
   "class": "minimax",
   "models": [
     {
+      "name": "MiniMax-M4",
+      "context_length": 1000000,
+      "max_output": 262144,
+      "model_types": [
+        "chat",
+        "vision"
+      ],
+      "tools": {
+        "support": true
+      },
+      "thinking": {
+        "default_value": true,
+        "clear_thinking": false
+      }
+    },
+    {
+      "name": "MiniMax-M3.1-Flash",
+      "context_length": 1000000,
+      "max_output": 131072,
+      "model_types": [
+        "chat",
+        "vision"
+      ],
+      "thinking": {
+        "default_value": true,
+        "clear_thinking": false
+      }
+    },
+    {
       "name": "MiniMax-M3",
-      "content_length": 1024000,
+      "context_length": 1024000,
       "max_output": 131072,
       "model_types": [
-        "chat"
+        "chat",
+        "vision"
       ],
       "thinking": {
         "default_value": true,
@@ -26,8 +56,8 @@
       }
     },
     {
-      "name": "minimax-m2.7",
-      "content_length": 204800,
+      "name": "MiniMax-M2.7",
+      "context_length": 204800,
       "max_output": 128000,
       "model_types": [
         "chat"
@@ -38,8 +68,8 @@
       }
     },
     {
-      "name": "minimax-m2.7-highspeed",
-      "content_length": 204800,
+      "name": "MiniMax-M2.7-highspeed",
+      "context_length": 204800,
       "max_output": 131072,
       "model_types": [
         "chat"
@@ -50,8 +80,8 @@
       }
     },
     {
-      "name": "minimax-m2.5",
-      "content_length": 204800,
+      "name": "MiniMax-M2.5",
+      "context_length": 204800,
       "max_output": 128000,
       "model_types": [
         "chat"
@@ -62,8 +92,8 @@
       }
     },
     {
-      "name": "minimax-m2.5-highspeed",
-      "content_length": 204800,
+      "name": "MiniMax-M2.5-highspeed",
+      "context_length": 204800,
       "max_output": 131072,
       "model_types": [
         "chat"
@@ -74,8 +104,8 @@
       }
     },
     {
-      "name": "minimax-m2.1",
-      "content_length": 204800,
+      "name": "MiniMax-M2.1",
+      "context_length": 204800,
       "max_output": 128000,
       "model_types": [
         "chat"
@@ -86,8 +116,8 @@
       }
     },
     {
-      "name": "minimax-m2.1-highspeed",
-      "content_length": 204800,
+      "name": "MiniMax-M2.1-highspeed",
+      "context_length": 204800,
       "max_output": 131072,
       "model_types": [
         "chat"
@@ -98,8 +128,8 @@
       }
     },
     {
-      "name": "minimax-m2",
-      "content_length": 204800,
+      "name": "MiniMax-M2",
+      "context_length": 204800,
       "max_output": 128000,
       "model_types": [
         "chat"
@@ -110,8 +140,8 @@
       }
     },
     {
-      "name": "minimax-m2-her",
-      "content_length": 65536,
+      "name": "M2-her",
+      "context_length": 65536,
       "max_output": 16384,
       "model_types": [
         "chat"

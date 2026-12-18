@@ -70,23 +70,43 @@ export const initialLlmBaseValues = {
   frequency_penalty: 0.7,
   presence_penalty: 0.4,
   max_tokens: 256,
+  thinking: 'disabled' as const,
 };
+
+export enum FlowType {
+  Agent = 'agent',
+  Compiler = 'compiler',
+  Flow = 'flow',
+}
 
 export enum AgentCategory {
   AgentCanvas = 'agent_canvas',
   DataflowCanvas = 'dataflow_canvas',
 }
 
+export enum RetrievalFrom {
+  Dataset = 'dataset',
+  Memory = 'memory',
+}
+
+export enum AgentSessionSource {
+  Agent = 'agent',
+  Workflow = 'workflow',
+  ChatChannel = 'chat_channel',
+  EmbedWeb = 'embed_web',
+}
+
 export enum AgentQuery {
   Category = 'category',
+  CanvasCategory = 'canvas_category',
 }
 
 export enum Operator {
   Begin = 'Begin',
   Retrieval = 'Retrieval',
   Categorize = 'Categorize',
+  ScoredSwitch = 'ScoredSwitch',
   Message = 'Message',
-  RewriteQuestion = 'RewriteQuestion',
   DuckDuckGo = 'DuckDuckGo',
   Wikipedia = 'Wikipedia',
   PubMed = 'PubMed',
@@ -119,8 +139,18 @@ export enum Operator {
   BGPT = 'BGPT',
   KeenableSearch = 'KeenableSearch',
   YouComSearch = 'YouComSearch',
+  PerplexitySearch = 'PerplexitySearch',
+  SofyaSearch = 'SofyaSearch',
+  Search1APISearch = 'Search1APISearch',
+  Search1APICrawl = 'Search1APICrawl',
+  SearchApiSearch = 'SearchApiSearch',
+  SpecStreamSearch = 'SpecStreamSearch',
+  SpecStreamExtract = 'SpecStreamExtract',
+  AnySearchSearch = 'AnySearchSearch',
+  AnySearchDiscover = 'AnySearchDiscover',
+  AnySearchExtract = 'AnySearchExtract',
+  Datacircle = 'Datacircle',
   DocGenerator = 'DocGenerator',
-  Browser = 'Browser',
   Placeholder = 'Placeholder',
   DataOperations = 'DataOperations',
   ListOperations = 'ListOperations',
@@ -129,8 +159,14 @@ export enum Operator {
   File = 'File', // pipeline
   Parser = 'Parser',
   Tokenizer = 'Tokenizer',
+  GeneralChunker = 'GeneralChunker',
   TokenChunker = 'TokenChunker',
   TitleChunker = 'TitleChunker',
+  ManualChunker = 'ManualChunker',
+  TableChunker = 'TableChunker',
+  QAChunker = 'QAChunker',
+  OneChunker = 'OneChunker',
+  PageChunker = 'PageChunker',
   Extractor = 'Extractor',
   Compiler = 'Compiler',
   Loop = 'Loop',
@@ -155,6 +191,21 @@ export enum ComparisonOperator {
   In = 'in',
   NotIn = 'not in',
 }
+
+export const CanvasSwitchOperators: ComparisonOperator[] = [
+  ComparisonOperator.Equal,
+  ComparisonOperator.NotEqual,
+  ComparisonOperator.GreatThan,
+  ComparisonOperator.GreatEqual,
+  ComparisonOperator.LessThan,
+  ComparisonOperator.LessEqual,
+  ComparisonOperator.Contains,
+  ComparisonOperator.NotContains,
+  ComparisonOperator.StartWith,
+  ComparisonOperator.EndWith,
+  ComparisonOperator.Empty,
+  ComparisonOperator.NotEmpty,
+];
 
 export const SwitchOperatorOptions = [
   { value: ComparisonOperator.Equal, label: 'equal', icon: 'equal' },

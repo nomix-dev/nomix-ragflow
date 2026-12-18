@@ -15,12 +15,13 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
-	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,9 +29,12 @@ import (
 	"github.com/gin-gonic/gin"
 	goredis "github.com/redis/go-redis/v9"
 
+	"ragflow/internal/agent/canvas"
 	"ragflow/internal/common"
 	"ragflow/internal/dao"
 	"ragflow/internal/entity"
+	"ragflow/internal/permission"
+	"ragflow/internal/permission/testsupport"
 	"ragflow/internal/service"
 )
 
@@ -56,8 +60,11 @@ func newWebhookTraceTestHandler(t *testing.T) (*AgentHandler, *goredis.Client) {
 	originalDB := dao.DB
 	dao.DB = db
 	t.Cleanup(func() { dao.DB = originalDB })
+	if err := testsupport.PrepareEnterprisePermissionFixture(db, "u1", "u1"); err != nil {
+		t.Fatalf("prepare webhook trace permission fixture: %v", err)
+	}
 	if err := db.Create(&entity.UserCanvas{ID: "c1", UserID: "u1", Title: sptr("Test")}).Error; err != nil {
-		t.Fatalf("create canvas: %v", err)
+		t.Fatalf("create agent: %v", err)
 	}
 
 	mr, err := miniredis.Run()
@@ -70,7 +77,7 @@ func newWebhookTraceTestHandler(t *testing.T) (*AgentHandler, *goredis.Client) {
 
 	ctx := t.Context()
 	h := NewAgentHandler(ctx, service.NewAgentService(), nil).
-		WithRedisGetter(func(key string) (string, error) {
+		WithRedisGetter(func(_ context.Context, key string) (string, error) {
 			value, getErr := rdb.Get(ctx, key).Result()
 			if errors.Is(getErr, goredis.Nil) {
 				return "", nil
@@ -90,6 +97,16 @@ func requestWebhookTrace(t *testing.T, h *AgentHandler, canvasID, userID string,
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest("GET", path, nil)
+	var user entity.User
+	if err := dao.DB.Where("id = ?", userID).FirstOrCreate(&user, entity.User{ID: userID}).Error; err != nil {
+		t.Fatalf("ensure webhook trace caller: %v", err)
+	}
+	if err := testsupport.PrepareEnterprisePermissionFixture(dao.DB, "u1", userID, "u1"); err != nil {
+		t.Fatalf("prepare webhook trace caller permission: %v", err)
+	}
+	c.Request = c.Request.WithContext(permission.WithIdentity(c.Request.Context(),
+		userID, "u1",
+	))
 	c.Set("user", &entity.User{ID: userID})
 	c.Set("user_id", userID)
 	c.Params = gin.Params{{Key: "canvas_id", Value: canvasID}}
@@ -112,6 +129,168 @@ func seedWebhookTrace(t *testing.T, rdb *goredis.Client, canvasID string, webhoo
 	}
 	if err = rdb.Set(t.Context(), "webhook-trace-"+canvasID+"-logs", payload, 0).Err(); err != nil {
 		t.Fatalf("seed trace: %v", err)
+	}
+}
+
+// TestAppendWebhookTracePersistsReadableEvents covers sequential appends and polling.
+func TestAppendWebhookTracePersistsReadableEvents(t *testing.T) {
+	mr, err := miniredis.Run()
+	if err != nil {
+		t.Fatalf("miniredis.Run: %v", err)
+	}
+	t.Cleanup(mr.Close)
+	rdb := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	ctx := t.Context()
+	start := time.Unix(1_700_000_000, 0)
+	if err = appendWebhookTraceWithClient(ctx, rdb, "c1", start, canvas.RunEvent{
+		Type:      "message",
+		Data:      `{"content":"hello"}`,
+		SessionID: "task-1",
+	}); err != nil {
+		t.Fatalf("append message trace: %v", err)
+	}
+	if err = appendWebhookTraceWithClient(ctx, rdb, "c1", start, canvas.RunEvent{
+		Type: "finished",
+		Data: `{"success":true}`,
+	}); err != nil {
+		t.Fatalf("append finished trace: %v", err)
+	}
+
+	const key = "webhook-trace-c1-logs"
+	raw, err := rdb.Get(ctx, key).Result()
+	if err != nil {
+		t.Fatalf("read persisted trace: %v", err)
+	}
+	sinceTS := float64(start.Unix() - 1)
+	discovery, err := pollWebhookTrace(raw, sinceTS, "")
+	if err != nil || discovery.WebhookID == nil {
+		t.Fatalf("discover persisted trace: result=%+v err=%v", discovery, err)
+	}
+	poll, err := pollWebhookTrace(raw, sinceTS, *discovery.WebhookID)
+	if err != nil {
+		t.Fatalf("poll persisted trace: %v", err)
+	}
+	if len(poll.Events) != 2 || poll.Events[0]["event"] != "message" || poll.Events[1]["event"] != "finished" {
+		t.Fatalf("persisted events = %+v, want message and finished", poll.Events)
+	}
+	if !poll.Finished {
+		t.Fatal("persisted trace should be finished")
+	}
+	if ttl := mr.TTL(key); ttl != webhookTraceTTL {
+		t.Fatalf("trace TTL = %s, want 10m0s", ttl)
+	}
+}
+
+// TestAppendWebhookTracePreservesConcurrentRuns covers overlapping runs on one agent key.
+func TestAppendWebhookTracePreservesConcurrentRuns(t *testing.T) {
+	mr, err := miniredis.Run()
+	if err != nil {
+		t.Fatalf("miniredis.Run: %v", err)
+	}
+	t.Cleanup(mr.Close)
+	rdb := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	const runCount = 32
+	ctx := t.Context()
+	errorsByRun := make(chan error, runCount)
+	var wg sync.WaitGroup
+	for index := range runCount {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			start := time.Unix(1_700_000_000, int64(index)*int64(time.Millisecond))
+			errorsByRun <- appendWebhookTraceWithClient(ctx, rdb, "c1", start, canvas.RunEvent{
+				Type:      "message",
+				SessionID: "task-" + strconv.Itoa(index),
+			})
+		}()
+	}
+	wg.Wait()
+	close(errorsByRun)
+	for appendErr := range errorsByRun {
+		if appendErr != nil {
+			t.Fatalf("append concurrent trace: %v", appendErr)
+		}
+	}
+
+	const key = "webhook-trace-c1-logs"
+	raw, err := rdb.Get(ctx, key).Result()
+	if err != nil {
+		t.Fatalf("read concurrent trace: %v", err)
+	}
+	var persisted webhookTraceStore
+	if err = json.Unmarshal([]byte(raw), &persisted); err != nil {
+		t.Fatalf("decode concurrent trace: %v", err)
+	}
+	if got := len(persisted.Webhooks); got != runCount {
+		t.Fatalf("persisted runs = %d, want %d", got, runCount)
+	}
+	for runID, run := range persisted.Webhooks {
+		if len(run.Events) != 1 {
+			t.Errorf("run %s events = %d, want 1", runID, len(run.Events))
+		}
+	}
+	if ttl := mr.TTL(key); ttl != webhookTraceTTL {
+		t.Fatalf("trace TTL = %s, want 10m0s", ttl)
+	}
+}
+
+// TestAppendWebhookTraceOrdersConcurrentEvents protects incremental polling cursors.
+func TestAppendWebhookTraceOrdersConcurrentEvents(t *testing.T) {
+	mr, err := miniredis.Run()
+	if err != nil {
+		t.Fatalf("miniredis.Run: %v", err)
+	}
+	t.Cleanup(mr.Close)
+	rdb := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	const eventCount = 32
+	ctx := t.Context()
+	start := time.Unix(1_700_000_000, 0)
+	errorsByEvent := make(chan error, eventCount)
+	var wg sync.WaitGroup
+	for index := range eventCount {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errorsByEvent <- appendWebhookTraceWithClient(ctx, rdb, "c1", start, canvas.RunEvent{
+				Type:      "message",
+				SessionID: "task-" + strconv.Itoa(index),
+			})
+		}()
+	}
+	wg.Wait()
+	close(errorsByEvent)
+	for appendErr := range errorsByEvent {
+		if appendErr != nil {
+			t.Fatalf("append concurrent event: %v", appendErr)
+		}
+	}
+
+	raw, err := rdb.Get(ctx, "webhook-trace-c1-logs").Result()
+	if err != nil {
+		t.Fatalf("read concurrent events: %v", err)
+	}
+	var persisted webhookTraceStore
+	if err = json.Unmarshal([]byte(raw), &persisted); err != nil {
+		t.Fatalf("decode concurrent events: %v", err)
+	}
+	runID := strconv.FormatFloat(float64(start.UnixNano())/1e9, 'f', -1, 64)
+	events := persisted.Webhooks[runID].Events
+	if len(events) != eventCount {
+		t.Fatalf("persisted events = %d, want %d", len(events), eventCount)
+	}
+	previousTimestamp := float64(0)
+	for index, event := range events {
+		timestamp := webhookTraceEventTimestamp(event)
+		if timestamp <= previousTimestamp {
+			t.Fatalf("event %d timestamp = %v, want greater than %v", index, timestamp, previousTimestamp)
+		}
+		previousTimestamp = timestamp
 	}
 }
 
@@ -207,6 +386,21 @@ func TestGetAgentWebhookLogsPollsTraceIncrementally(t *testing.T) {
 	if !incremental.Data.Finished || incremental.Data.NextSinceTS != finishedTS {
 		t.Fatalf("incremental completion = %+v", incremental.Data)
 	}
+	for _, cursor := range []float64{incremental.Data.NextSinceTS, trailingTS} {
+		repeated := requestWebhookTrace(t, h, "c1", "u1", url.Values{
+			"since_ts":   {strconv.FormatFloat(cursor, 'f', -1, 64)},
+			"webhook_id": {*discovery.Data.WebhookID},
+		})
+		if repeated.Code != int(common.CodeSuccess) || repeated.Data == nil || !repeated.Data.Finished {
+			t.Fatalf("repeat at %f = %+v, want completed trace", cursor, repeated)
+		}
+		if repeated.Data.WebhookID == nil || *repeated.Data.WebhookID != *discovery.Data.WebhookID || repeated.Data.NextSinceTS != cursor {
+			t.Fatalf("repeat data = %+v, want unchanged run and cursor", repeated.Data)
+		}
+		if repeated.Data.Events == nil || len(repeated.Data.Events) != 0 {
+			t.Fatalf("repeat events = %#v, want no replayed or trailing events", repeated.Data.Events)
+		}
+	}
 }
 
 // TestGetAgentWebhookLogsHandlesMissingAndInvalidState covers empty and stale cursors.
@@ -235,6 +429,41 @@ func TestGetAgentWebhookLogsHandlesMissingAndInvalidState(t *testing.T) {
 	}
 }
 
+// TestGetAgentWebhookLogsStopsAfterExpiry checks the lifecycle of an expired selected trace.
+func TestGetAgentWebhookLogsStopsAfterExpiry(t *testing.T) {
+	h, rdb := newWebhookTraceTestHandler(t)
+	seedWebhookTrace(t, rdb, "c1", map[string]any{
+		"50": map[string]any{"start_ts": 50, "events": []any{}},
+	})
+	discovery := requestWebhookTrace(t, h, "c1", "u1", url.Values{"since_ts": {"42"}})
+	if discovery.Data == nil || discovery.Data.WebhookID == nil || discovery.Data.Finished {
+		t.Fatalf("discovery = %+v, want an active trace", discovery)
+	}
+	id := *discovery.Data.WebhookID
+	query := url.Values{"since_ts": {"50"}, "webhook_id": {id}}
+	key := "webhook-trace-c1-logs"
+	// Expire deterministically without sleeping or changing the wall clock.
+	if err := rdb.ExpireAt(t.Context(), key, time.Unix(1, 0)).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if exists, err := rdb.Exists(t.Context(), key).Result(); err != nil || exists != 0 {
+		t.Fatalf("trace key exists = %d, err = %v, want expired", exists, err)
+	}
+	for range 2 {
+		poll := requestWebhookTrace(t, h, "c1", "u1", query)
+		if poll.Code != int(common.CodeSuccess) || poll.Data == nil {
+			t.Fatalf("expired trace response = %+v", poll)
+		}
+		data := poll.Data
+		if !data.Finished || data.WebhookID == nil || *data.WebhookID != id || data.NextSinceTS != 50 {
+			t.Fatalf("expired trace = %+v, want finished with original ID and cursor", data)
+		}
+		if data.Events == nil || len(data.Events) != 0 {
+			t.Fatalf("expired trace events = %#v, want []", data.Events)
+		}
+	}
+}
+
 // TestGetAgentWebhookLogsRedactsRedisFailures covers corrupt data and backend errors.
 func TestGetAgentWebhookLogsRedactsRedisFailures(t *testing.T) {
 	h, rdb := newWebhookTraceTestHandler(t)
@@ -247,11 +476,11 @@ func TestGetAgentWebhookLogsRedactsRedisFailures(t *testing.T) {
 		t.Fatalf("corrupt response = %+v", corrupt)
 	}
 
-	h.WithRedisGetter(func(string) (string, error) {
-		return "", errors.New("redis password=secret")
+	h.WithRedisGetter(func(context.Context, string) (string, error) {
+		return "", errors.New("redis: connection refused")
 	})
 	failed := requestWebhookTrace(t, h, "c1", "u1", url.Values{"since_ts": {"0"}})
-	if failed.Code != int(common.CodeServerError) || strings.Contains(failed.Message, "password=secret") {
+	if failed.Code != int(common.CodeServerError) || failed.Message != common.CodeServerError.Message() {
 		t.Fatalf("redis failure response = %+v", failed)
 	}
 }
@@ -260,7 +489,7 @@ func TestGetAgentWebhookLogsRedactsRedisFailures(t *testing.T) {
 func TestGetAgentWebhookLogsChecksOwnershipBeforeRedis(t *testing.T) {
 	h, _ := newWebhookTraceTestHandler(t)
 	redisCalls := 0
-	h.WithRedisGetter(func(string) (string, error) {
+	h.WithRedisGetter(func(context.Context, string) (string, error) {
 		redisCalls++
 		return "", nil
 	})

@@ -6,13 +6,20 @@ import {
 import { PropsWithChildren } from 'react';
 import { useTranslation } from 'react-i18next';
 
-export const RunTooltip = ({ children }: PropsWithChildren) => {
+export interface RunTooltipProps extends PropsWithChildren {
+  tooltip?: string;
+}
+
+export const RunTooltip = ({
+  children,
+  tooltip = 'flow.testRun',
+}: RunTooltipProps) => {
   const { t } = useTranslation();
   return (
     <Tooltip>
       <TooltipTrigger asChild>{children}</TooltipTrigger>
       <TooltipContent>
-        <p>{t('flow.testRun')}</p>
+        <p>{t(tooltip)}</p>
       </TooltipContent>
     </Tooltip>
   );
